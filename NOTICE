@@ -25,5 +25,9 @@ https://github.com/debpalash/VoiceStudio
    对该文件设置了 export-ignore，因为它包含被复制的恶意命令样本（用于 CI
    拦截投毒 issue 的测试夹具），上游明确不在源码归档中分发该攻击样本。
    本镜像遵循同一做法，因此源码树与上游相差这一文件。
+6. .gitleaks.toml 在 allowlist 中新增两条精确字面量（文档里的 YOUR_TOKEN 占位符、
+   生成幂等键用的字符集）。这两条与上游 .gitleaksignore 里已记录的误报是同一内容，
+   但上游用绑定 commit 的指纹，镜像每次同步都是新提交、指纹无法命中，故改用
+   不随提交变化的字面量放行。
 
 原项目 LICENSE 与 LICENSE-NOTICE.md 随本仓库保留，本镜像同样以 AGPL-3.0 提供。

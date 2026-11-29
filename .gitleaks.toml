@@ -27,4 +27,13 @@ regexes = [
   '''^omnivoice\.dubSplit\.v1$''',
   # cryptography's Ed25519 private-key type name, not key material.
   '''^Ed25519PrivateKey$''',
+  # ── 中文版镜像新增（2026-11-29）────────────────────────────────────────
+  # 下列两条与上游 .gitleaksignore 里已记录的误报是同一内容。上游的忽略清单
+  # 使用绑定 commit 的指纹（commit:path:rule:line），镜像每次同步都是新提交、
+  # 行号也可能变化，指纹无法命中；因此改用精确锚定的字面量放行，长期有效。
+  # 文档中的 curl 示例用的是字面占位符，不是凭据（对应上游 docs/mobile.md 条目）。
+  '''^YOUR_TOKEN$''',
+  # 生成举报幂等键的字符集（A-Za-z0-9），不是密钥
+  # （对应上游 ContentReports.kt:generic-api-key 条目）。
+  '''^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789$''',
 ]
