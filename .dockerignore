@@ -8,7 +8,6 @@ env/
 # Node modules
 node_modules/
 bun.lockb
-.turbo/
 
 # Python caches
 __pycache__/
@@ -25,6 +24,9 @@ __pycache__/
 *.sqlite3
 omnivoice_data/
 frontend/dist/
+electron/out/
+electron/release/
+config/supermetry-app.generated.json
 
 # Git internals
 .git/

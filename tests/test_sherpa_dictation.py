@@ -208,18 +208,61 @@ def test_model_resolution_pins_offline_probe_and_download(monkeypatch, tmp_path)
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
     calls = []
 
+    downloaded = tmp_path / "downloaded"
+
     def fake_snapshot(**kwargs):
         calls.append(kwargs)
-        return "/cache/pinned"
+        downloaded.mkdir()
+        for filename in spec.files.values():
+            (downloaded / filename).write_bytes(b"model")
+        return str(downloaded)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
-    assert sd._resolve_model_dir(spec) == "/cache/pinned"
+    assert sd._resolve_model_dir(spec) == str(downloaded)
     assert calls == [{
         "repo_id": spec.repo_id,
         "revision": hf_revisions.revision_for(spec.repo_id),
         "allow_patterns": list(spec.files.values()),
         "cache_dir": str(tmp_path),
     }]
+
+
+def test_model_resolution_repairs_broken_snapshot_before_loading(monkeypatch, tmp_path):
+    """A zero-byte ONNX entry must be repaired before sherpa receives it (#1733)."""
+    from services import hf_cache_repair, sherpa_dictation as sd
+    import huggingface_hub
+
+    spec = sd.get_spec("sherpa-whisper-tiny")
+    revision = "6" * 40
+    repo = tmp_path / "models--csukuangfj--sherpa-onnx-whisper-tiny"
+    ref = repo / "refs" / "main"
+    ref.parent.mkdir(parents=True)
+    ref.write_text(revision + "\n", encoding="ascii")
+    snapshot = repo / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    broken = snapshot / spec.files["encoder"]
+    broken.write_bytes(b"")
+    for role in ("decoder", "tokens"):
+        (snapshot / spec.files[role]).write_bytes(b"model")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+
+    repairs = []
+
+    def fake_repair(repo_id, cache_dir):
+        repairs.append((repo_id, cache_dir))
+        broken.write_bytes(b"restored model")
+        return {"ok": True, "outcome": "healed_with_copies", "error": ""}
+
+    monkeypatch.setattr(hf_cache_repair, "repair_repo_cache", fake_repair)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda **_kwargs: pytest.fail("a repaired snapshot must be reused"),
+    )
+
+    assert sd._resolve_model_dir(spec) == str(snapshot)
+    assert repairs == [(spec.repo_id, str(tmp_path))]
+    assert broken.read_bytes() == b"restored model"
 
 
 def test_model_resolution_probes_preserved_legacy_snapshot(monkeypatch, tmp_path):
@@ -306,6 +349,29 @@ def test_backend_streaming_flag(fake_sherpa, no_download):
     from services import asr_backend as ab
     assert ab.SherpaDictationBackend(model_id="sherpa-zipformer-en-20m").streaming
     assert not ab.SherpaDictationBackend(model_id="sherpa-parakeet-tdt-v3").streaming
+
+
+@pytest.mark.parametrize("model_id,is_online", [
+    ("sherpa-parakeet-tdt-v3", False),
+    ("sherpa-zipformer-en-20m", True),
+])
+def test_transducer_performance_profile_controls_decode_search(
+    fake_sherpa, no_download, monkeypatch, model_id, is_online,
+):
+    from services import performance_profiles as profiles
+    from services import sherpa_dictation as sd
+
+    monkeypatch.setattr(profiles, "requested_tier", lambda family: "quality")
+    spec = sd.get_spec(model_id)
+    if is_online:
+        sd.build_online_recognizer(spec)
+        kwargs = fake_sherpa.OnlineRecognizer.last_kwargs
+    else:
+        sd.build_offline_recognizer(spec)
+        kwargs = fake_sherpa.OfflineRecognizer.last_kwargs
+
+    assert kwargs["decoding_method"] == "modified_beam_search"
+    assert kwargs["max_active_paths"] == 4
 
 
 def test_unknown_model_id_raises(fake_sherpa):
@@ -400,6 +466,27 @@ def test_get_sherpa_dictation_backend_reuses_warm_singleton(fake_sherpa, no_down
     ab._capture_backend_key = None
 
 
+def test_performance_tier_change_rebuilds_warm_dictation_backend(
+    fake_sherpa, no_download, monkeypatch,
+):
+    from core import prefs as _prefs
+    from services import asr_backend as ab
+
+    stored = {"performance_profile": {"dictation": "balanced"}}
+    monkeypatch.setattr(_prefs, "get", lambda key, default=None: stored.get(key, default))
+    ab._capture_backend = None
+    ab._capture_backend_key = None
+
+    balanced = ab.get_sherpa_dictation_backend("sherpa-parakeet-tdt-v3")
+    stored["performance_profile"]["dictation"] = "quality"
+    quality = ab.get_sherpa_dictation_backend("sherpa-parakeet-tdt-v3")
+
+    assert quality is not balanced
+    assert quality.performance_tier == "quality"
+    ab._capture_backend = None
+    ab._capture_backend_key = None
+
+
 def test_capture_backend_falls_back_when_dictation_disabled(monkeypatch):
     from services import asr_backend as ab
     ab._capture_backend = None
@@ -417,3 +504,38 @@ def test_capture_backend_falls_back_when_dictation_disabled(monkeypatch):
     # cleanup singleton so other tests start clean
     ab._capture_backend = None
     ab._capture_backend_key = None
+
+
+def test_sherpa_engine_defaults_to_dictation_model_pref(fake_sherpa, no_download, monkeypatch):
+    """The ``sherpa-onnx-asr`` *engine* (dub/batch transcription, and the
+    no-arg constructor) must load the model the user picked for dictation —
+    not silently fall back to Whisper Tiny while the Voice panel / Engines
+    menu shows Parakeet selected. Env pin still wins; a demoted or unknown
+    pref falls through to the catalogue default; ``dictation.enabled`` is
+    irrelevant to the engine."""
+    from services import asr_backend as ab
+    from services import sherpa_dictation as sd
+
+    prefs_store = {"dictation.enabled": False, "dictation.model_id": "sherpa-parakeet-tdt-v3"}
+    from core import prefs as _prefs
+    monkeypatch.setattr(_prefs, "get", lambda k, d=None: prefs_store.get(k, d))
+    monkeypatch.delenv("OMNIVOICE_SHERPA_ASR_MODEL", raising=False)
+    monkeypatch.setattr(sd, "is_demoted", lambda mid: False)
+
+    assert ab.sherpa_engine_model_id() == "sherpa-parakeet-tdt-v3"
+    assert ab.SherpaDictationBackend().spec.id == "sherpa-parakeet-tdt-v3"
+    assert ab._offline_asr_repo("sherpa-onnx-asr") == sd.get_spec("sherpa-parakeet-tdt-v3").repo_id
+
+    # Demoted on this host → default, never the demoted pick.
+    monkeypatch.setattr(sd, "is_demoted", lambda mid: mid == "sherpa-parakeet-tdt-v3")
+    assert ab.sherpa_engine_model_id() == sd.DEFAULT_MODEL_ID
+
+    # Unknown / stale pref → default.
+    monkeypatch.setattr(sd, "is_demoted", lambda mid: False)
+    prefs_store["dictation.model_id"] = "not-a-model"
+    assert ab.sherpa_engine_model_id() == sd.DEFAULT_MODEL_ID
+
+    # Explicit env pin beats the pref.
+    prefs_store["dictation.model_id"] = "sherpa-parakeet-tdt-v3"
+    monkeypatch.setenv("OMNIVOICE_SHERPA_ASR_MODEL", "sherpa-zipformer-en-20m")
+    assert ab.SherpaDictationBackend().spec.id == "sherpa-zipformer-en-20m"

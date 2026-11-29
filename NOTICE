@@ -7,12 +7,23 @@ Copyright 2026 Easin
 https://github.com/debpalash/VoiceStudio
 原项目版权：Copyright (c) debpalash
 
-相对原项目的变化：主 README 采用项目官方提供的简体中文翻译
-（原 README_CN.md，英文原版保留为 README.en.md）；.github 下的
-社区文档（CONTRIBUTING / CODE_OF_CONDUCT / SECURITY / SUPPORT /
-PR 与 issue 模板）翻译为中文；未保留原项目的赞助与捐赠内容
-（FUNDING.yml、SPONSORS.md、赞助区块与相关徽章）；修正了中文
-README 中 Colab 笔记本的引用路径。应用源码（backend / frontend /
-omnivoice / tests 等）与原版逐字节一致，零改动。docs/ 目录的
-英文文档保留原文。原项目 LICENSE 与 LICENSE-NOTICE.md 随本仓库
-保留，本镜像同样以 AGPL-3.0 提供。
+同步基线：bfdd33ac498c817f5a202f9a9d88bb1707559505（见 .upstream-sync-sha）
+同步日期：2026-11-29
+
+相对原项目的变化：
+
+1. 主 README 采用项目官方提供的简体中文翻译（上游 docs/readme/README_CN.md），
+   为适配仓库根目录修正了其中的相对路径；英文原版 README 保留为 README.en.md。
+2. .github 下的社区文档（CONTRIBUTING / CODE_OF_CONDUCT / SECURITY / SUPPORT /
+   pull_request_template / issue 模板）翻译为中文。YAML 模板只翻译展示文本，
+   labels、id、type 等结构字段与上游逐字一致，以保证 GitHub 模板正常工作。
+3. 未保留原项目的赞助与捐赠内容（FUNDING.yml、SPONSORS.md、sponsor.yml
+   以及 README 中的赞助区块与相关徽章），与上一版本的处理方式一致。
+4. 应用源码（backend / frontend / electron / mobile / cli / tests 等）与原版
+   逐字节一致，零改动。docs/ 目录下的英文文档保留原文。
+5. 唯一有意排除的上游文件：tests/test_scam_guard.py。上游在 .gitattributes 中
+   对该文件设置了 export-ignore，因为它包含被复制的恶意命令样本（用于 CI
+   拦截投毒 issue 的测试夹具），上游明确不在源码归档中分发该攻击样本。
+   本镜像遵循同一做法，因此源码树与上游相差这一文件。
+
+原项目 LICENSE 与 LICENSE-NOTICE.md 随本仓库保留，本镜像同样以 AGPL-3.0 提供。

@@ -1,11 +1,12 @@
+catalog: docs/feature-catalog.md
 # Canonical feature inventory — the single source of truth that the daily
 # docs-drift job (.github/workflows/docs-drift.yml) diffs against README.md,
 # docs/, and the engine registries via scripts/check-docs-drift.py.
 #
 # When a PR adds or removes an engine or user-facing feature, update this
 # file in the same PR — otherwise the nightly job opens/updates the rolling
-# `docs-drift` issue. Spec: docs/competitive-analysis.md Spec 9a /
-# docs/specs/2026-06-12-elevenlabs-parity-program.md Wave 0.1.
+# `docs-drift` issue. See docs/competitive-analysis.md Spec 9a for the
+# rationale and docs/feature-catalog.md for the current reader-facing list.
 
 # Each name must appear verbatim in README.md (the Features grid).
 features:
@@ -35,6 +36,9 @@ tts_engines:
   - id: cosyvoice
     readme: CosyVoice 3
     doc: docs/engines/cosyvoice.md
+  - id: cosyvoice-gguf
+    readme: CosyVoice 3 GGUF
+    doc: docs/engines/cosyvoice-gguf.md
   - id: kittentts
     readme: KittenTTS
   - id: mlx-audio
@@ -59,7 +63,17 @@ tts_engines:
   - id: confucius4-tts
     readme: "**Confucius4-TTS**"
     doc: docs/engines/confucius4-tts.md
+  - id: qwen3-tts
+    doc: docs/engines/mlx-audio.md
+  - id: ming-tts
+    doc: docs/engines/ming-tts.md
   - id: pockettts
+  - id: audiocpp
+    doc: docs/engines/audio-cpp.md
+  - id: audiocpp-dots
+    doc: docs/engines/audio-cpp.md
+  - id: audiocpp-drama3
+    doc: docs/engines/audio-cpp.md
 
 # Same contract against backend/services/asr_backend.py _REGISTRY.
 asr_engines:
@@ -82,13 +96,11 @@ asr_engines:
   - id: sherpa-onnx-asr
     readme: "**sherpa-onnx** (live dictation)"
   - id: openai-compat-asr
-    readme: "**OpenAI-compatible** ⚠️ remote"
+    readme: "**OpenAI-compatible** ⚠️ configured server"
 
 # Doc files that must exist (the install path users are sent to).
 docs:
   - docs/downloading-models.md
-  - docs/remote-workers.md
-  - docs/adr/inbound-node-mode.md
   - docs/branding.md
   - docs/install/macos.md
   - docs/install/windows.md

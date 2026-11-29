@@ -30,6 +30,21 @@ _SIGNATURE = (
 )
 
 
+def _missing_feature_extractor(path):
+    """Reproduce Transformers' missing-processor diagnostic for either path style."""
+    return (
+        f"Can't load feature extractor for '{path}'. If you were trying to load "
+        "it from 'https://huggingface.co/models', make sure you don't have a "
+        f"local directory with the same name. Otherwise, make sure '{path}' is "
+        "the correct path to a directory containing a preprocessor_config.json file"
+    )
+
+
+_FEATURE_EXTRACTOR_SIGNATURE = _missing_feature_extractor(
+    "/cache/models--k2-fsa--OmniVoice/snapshots/revision/audio_tokenizer"
+)
+
+
 def _symlink_or_skip(target: str, link: str) -> None:
     """Create a symlink, skipping the test where the OS forbids it (Windows
     without Developer Mode). CI's full pytest run is Linux, so coverage holds."""
@@ -170,6 +185,240 @@ def test_repair_removes_only_broken_and_redownloads(tmp_path, monkeypatch):
     assert (snap / "config.json").read_bytes() == b'{"ok": true}'
     assert (snap / "tokenizer.json").read_bytes() == b'{"tok": 1}'
     assert (repo_dir / "blobs" / "blob-config").exists()
+
+
+def test_repair_restores_through_the_selected_endpoint(tmp_path, monkeypatch):
+    """The restore follows the endpoint selection every download already uses.
+
+    Explicit ``HF_ENDPOINT`` still wins. When it is unset and the automatic
+    selection's cached decision picked a mirror, the parallel repair path
+    (``model_manager._repair_model_cache``) re-downloads from that mirror —
+    this path always fell back to huggingface.co, which is unreachable for
+    exactly the users a mirror exists for, so a healed cache failed to
+    restore there. Built without symlinks so the case runs on every host.
+    """
+    import huggingface_hub
+
+    # huggingface_hub fixes its default endpoint from the environment at import
+    # time; a dev shell that exported HF_ENDPOINT=... must not leak into the
+    # assertions that exercise the "no endpoint picked" path.
+    from huggingface_hub import constants as hf_constants
+
+    monkeypatch.setattr(hf_constants, "ENDPOINT", "https://huggingface.co")
+
+    repo_dir = tmp_path / "models--k2-fsa--OmniVoice"
+    snap = repo_dir / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "tokenizer.json").write_bytes(b'{"tok": 1}')  # healthy regular file
+    calls = []
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    from services.hf_revisions import CURATED_REVISIONS
+    monkeypatch.setitem(CURATED_REVISIONS, "k2-fsa/OmniVoice", "a" * 40)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **k: calls.append(k))
+    from services import endpoint_race
+    monkeypatch.setattr(endpoint_race, "effective_endpoint",
+                        lambda: "https://hf-mirror.com")
+
+    (snap / "model.safetensors").write_bytes(b"")  # zero-byte weight = broken
+    summary = hf_cache_repair.repair_repo_cache("k2-fsa/OmniVoice")
+    assert summary["ok"] is True
+    assert calls == [{
+        "repo_id": "k2-fsa/OmniVoice",
+        "revision": "a" * 40,
+        "cache_dir": str(tmp_path),
+        "endpoint": "https://hf-mirror.com",
+        "token": False,  # a mirror never receives the HF token
+    }]
+    assert not os.path.lexists(snap / "model.safetensors")
+    # The canonical endpoint is never forced on an auto host without a pick.
+    monkeypatch.setattr(endpoint_race, "effective_endpoint", lambda: None)
+    calls.clear()
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **k: calls.append(k))
+    (snap / "model.safetensors").write_bytes(b"")
+    summary = hf_cache_repair.repair_repo_cache("k2-fsa/OmniVoice")
+    assert summary["ok"] is True
+    assert calls == [{"repo_id": "k2-fsa/OmniVoice", "revision": "a" * 40,
+                      "cache_dir": str(tmp_path)}]
+
+
+def test_repair_of_an_unmatched_repo_defaults_to_the_canonical_endpoint(
+    tmp_path, monkeypatch
+):
+    """When the catalogue cannot confirm a repository is ungated (empty or
+    unreadable catalog), the restore stays on the canonical endpoint, which is
+    where it ran before the automatic selection was consulted. A genuinely
+    gated repository whose entry failed to load must therefore never reach an
+    automatically picked mirror, because the mirror gets no token."""
+    import huggingface_hub
+
+    from services import endpoint_race
+    from services import model_catalogue
+    from services.hf_revisions import CURATED_REVISIONS
+
+    from huggingface_hub import constants as hf_constants
+
+    monkeypatch.setattr(hf_constants, "ENDPOINT", "https://huggingface.co")
+    monkeypatch.setattr(model_catalogue, "KNOWN_MODELS", [])
+    monkeypatch.setattr(
+        endpoint_race, "effective_endpoint", lambda: "https://hf-mirror.com"
+    )
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
+    repo_dir = tmp_path / "models--pyannote--speaker-diarization-3.1"
+    snap = repo_dir / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setitem(
+        CURATED_REVISIONS, "pyannote/speaker-diarization-3.1", "b" * 40
+    )
+    calls = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **k: calls.append(k))
+
+    (snap / "pipeline_config.json").write_bytes(b"")  # zero-byte JSON = broken
+    summary = hf_cache_repair.repair_repo_cache("pyannote/speaker-diarization-3.1")
+    assert summary["ok"] is True
+    assert calls == [{
+        "repo_id": "pyannote/speaker-diarization-3.1",
+        "revision": "b" * 40,
+        "cache_dir": str(tmp_path),
+        "endpoint": "https://huggingface.co",
+    }]
+
+
+def test_repair_of_a_gated_repo_restores_through_the_canonical_endpoint(
+    tmp_path, monkeypatch
+):
+    """A gated repository cannot be restored through an automatically picked
+    mirror: mirrors never receive the HF token. The restore falls back to the
+    canonical endpoint unless the user explicitly configured a mirror, the
+    same rule ``endpoint_race.download_endpoint(gated=True)`` applies to
+    downloads. The synthetic catalogue carries an ungated entry that lists the
+    gated repo as a dependency, so if the direct gated match were skipped the
+    dependency edge alone would classify the repo as ungated and this test
+    would fail (the mirror would be selected)."""
+    import huggingface_hub
+
+    from services import endpoint_race
+    from services import model_catalogue
+    from services.hf_revisions import CURATED_REVISIONS
+
+    from huggingface_hub import constants as hf_constants
+
+    monkeypatch.setattr(hf_constants, "ENDPOINT", "https://huggingface.co")
+    monkeypatch.setattr(model_catalogue, "KNOWN_MODELS", [
+        {
+            "repo_id": "pyannote/speaker-diarization-3.1",
+            "gated": True,
+            "requires_hf_token": True,
+            "dependencies": [{"repo_id": "pyannote/segmentation-3.0"}],
+        },
+        {
+            "repo_id": "other-public-model",
+            "dependencies": [{"repo_id": "pyannote/speaker-diarization-3.1"}],
+        },
+    ])
+    real_effective_endpoint = endpoint_race.effective_endpoint
+    monkeypatch.setattr(
+        endpoint_race, "effective_endpoint", lambda: "https://hf-mirror.com"
+    )
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
+    repo_dir = tmp_path / "models--pyannote--speaker-diarization-3.1"
+    snap = repo_dir / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "pipeline_config.json").write_bytes(b"pipeline: init\n")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setitem(
+        CURATED_REVISIONS, "pyannote/speaker-diarization-3.1", "b" * 40
+    )
+    calls = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **k: calls.append(k))
+
+    (snap / "pipeline_config.json").write_bytes(b"")  # zero-byte JSON = broken
+    summary = hf_cache_repair.repair_repo_cache("pyannote/speaker-diarization-3.1")
+    assert summary["ok"] is True
+    # The automatic mirror is ignored for a gated repo; the canonical
+    # endpoint restores it and the token policy adds no explicit token (the
+    # library's own lookup applies on huggingface.co).
+    assert calls == [{
+        "repo_id": "pyannote/speaker-diarization-3.1",
+        "revision": "b" * 40,
+        "cache_dir": str(tmp_path),
+        "endpoint": "https://huggingface.co",
+    }]
+    # An explicit user mirror still wins, gating included: the user chose it.
+    # Restore the real effective_endpoint so the explicit configuration flows
+    # through exactly as production resolves it.
+    monkeypatch.setenv("HF_ENDPOINT", "https://user-chosen.example/mirror")
+    monkeypatch.setattr(endpoint_race, "effective_endpoint", real_effective_endpoint)
+    calls.clear()
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **k: calls.append(k))
+    (snap / "pipeline_config.json").write_bytes(b"")
+    summary = hf_cache_repair.repair_repo_cache("pyannote/speaker-diarization-3.1")
+    assert summary["ok"] is True
+    assert calls == [{
+        "repo_id": "pyannote/speaker-diarization-3.1",
+        "revision": "b" * 40,
+        "cache_dir": str(tmp_path),
+        "endpoint": "https://user-chosen.example/mirror",
+        "token": False,
+    }]
+
+
+def test_repair_of_a_gated_dependency_also_avoids_the_mirror(tmp_path, monkeypatch):
+    """pyannote/segmentation-3.0 is not its own catalogue entry; it ships as a
+    dependency of the gated diarisation entry, so the gating lookup must see
+    it through that edge. The synthetic catalogue also carries an ungated
+    direct entry for the dependency repo, so if the dependency edge were
+    ignored the repo would classify as ungated and this test would fail (the
+    mirror would be selected)."""
+    import huggingface_hub
+
+    from services import endpoint_race
+    from services import model_catalogue
+    from services.hf_revisions import CURATED_REVISIONS
+
+    from huggingface_hub import constants as hf_constants
+
+    monkeypatch.setattr(hf_constants, "ENDPOINT", "https://huggingface.co")
+    monkeypatch.setattr(model_catalogue, "KNOWN_MODELS", [
+        {
+            "repo_id": "pyannote/speaker-diarization-3.1",
+            "gated": True,
+            "requires_hf_token": True,
+            "dependencies": [{"repo_id": "pyannote/segmentation-3.0"}],
+        },
+        {"repo_id": "pyannote/segmentation-3.0"},
+    ])
+    monkeypatch.setattr(
+        endpoint_race, "effective_endpoint", lambda: "https://hf-mirror.com"
+    )
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
+    repo_dir = tmp_path / "models--pyannote--segmentation-3.0"
+    snap = repo_dir / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setitem(CURATED_REVISIONS, "pyannote/segmentation-3.0", "c" * 40)
+    calls = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **k: calls.append(k))
+
+    (snap / "pytorch_model.bin").write_bytes(b"")
+    summary = hf_cache_repair.repair_repo_cache("pyannote/segmentation-3.0")
+    assert summary["ok"] is True
+    assert calls == [{
+        "repo_id": "pyannote/segmentation-3.0",
+        "revision": "c" * 40,
+        "cache_dir": str(tmp_path),
+        "endpoint": "https://huggingface.co",
+    }]
 
 
 def test_repair_noop_on_healthy_cache_skips_download(tmp_path, monkeypatch):
@@ -317,24 +566,9 @@ def test_repo_cache_dir_uses_env_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def model_manager(monkeypatch):
-    for mod_name in ("core.config", "services.model_manager"):
-        if getattr(sys.modules.get(mod_name), "__file__", None) is None:
-            sys.modules.pop(mod_name, None)
-
-    import services.model_manager as mm
-
-    monkeypatch.setattr(mm, "_torch", None)
-    monkeypatch.setattr(mm, "_OmniVoice", None)
-    monkeypatch.setattr(mm, "model", None)
-    monkeypatch.setattr(mm, "_LINK_REPAIR_ATTEMPTED", set())
-    monkeypatch.setenv("OMNIVOICE_MODEL", "test/checkpoint")
-    monkeypatch.delenv("OMNIVOICE_PRELOAD_TTS_ASR", raising=False)
-    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
-    monkeypatch.setattr(mm, "_lazy_torch", lambda: SimpleNamespace(float16="float16"))
-    monkeypatch.setattr(mm, "get_best_device", lambda: "cpu")
-    return mm
+def model_manager(offline_model_manager, monkeypatch):
+    monkeypatch.setattr(offline_model_manager, "_LINK_REPAIR_ATTEMPTED", set())
+    return offline_model_manager
 
 
 def _healed_summary(repo_id="test/checkpoint"):
@@ -343,7 +577,9 @@ def _healed_summary(repo_id="test/checkpoint"):
             "outcome": "healed_with_links", "ok": True, "error": ""}
 
 
-def test_signature_failure_link_repairs_and_retries(model_manager, monkeypatch):
+@pytest.mark.parametrize("signature", [_SIGNATURE, _FEATURE_EXTRACTOR_SIGNATURE],
+                         ids=["weights", "feature-extractor"])
+def test_signature_failure_link_repairs_and_retries(model_manager, monkeypatch, signature):
     """The core fix: first load hits the missing-weights signature, the link
     self-heal repairs the snapshot, and the single retry succeeds — the legacy
     resume ladder (a real network re-download) is never entered."""
@@ -363,9 +599,10 @@ def test_signature_failure_link_repairs_and_retries(model_manager, monkeypatch):
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
+            """Fail once so the test observes a successful snapshot-link retry."""
             cls.attempts += 1
             if cls.attempts == 1:
-                raise OSError(_SIGNATURE)
+                raise OSError(signature)
             return SimpleNamespace(llm=object())
 
     monkeypatch.setattr(model_manager, "_lazy_omnivoice", lambda: FlakyOmniVoice)
@@ -426,7 +663,9 @@ def test_unrelated_load_error_does_not_trigger_repair(model_manager, monkeypatch
     assert repair_calls == []
 
 
-def test_noop_repair_falls_through_to_resume_ladder(model_manager, monkeypatch):
+@pytest.mark.parametrize("signature", [_SIGNATURE, _FEATURE_EXTRACTOR_SIGNATURE],
+                         ids=["weights", "feature-extractor"])
+def test_noop_repair_falls_through_to_resume_ladder(model_manager, monkeypatch, signature):
     """No broken links found → rung 0 must not eat the load retry budget; the
     pre-existing resume repair (#581) still runs and heals the cache."""
     monkeypatch.setattr(
@@ -447,9 +686,10 @@ def test_noop_repair_falls_through_to_resume_ladder(model_manager, monkeypatch):
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
+            """Fail once so the test observes the resume-repair load attempt."""
             cls.attempts += 1
             if cls.attempts == 1:
-                raise OSError(_SIGNATURE)
+                raise OSError(signature)
             return SimpleNamespace(llm=object())
 
     monkeypatch.setattr(model_manager, "_lazy_omnivoice", lambda: Flaky)
@@ -564,3 +804,69 @@ def test_incomplete_cache_predicate_does_not_overmatch():
     assert not failure.is_incomplete_cache_message("nothing found in directory /tmp")
     assert not failure.is_incomplete_cache_message("")
     assert failure.classify("no file named foo.wav") != "MODEL_CACHE_CORRUPT"
+
+
+@pytest.mark.parametrize("path", [
+    "/cache/models--k2-fsa--OmniVoice/snapshots/revision/audio_tokenizer",
+    r"C:\cache\models--k2-fsa--OmniVoice\snapshots\revision\audio_tokenizer",
+])
+def test_missing_feature_extractor_classification(path):
+    """Missing processor config needs resume repair, not corrupt-file replacement."""
+    text = _missing_feature_extractor(path)
+    assert failure.is_incomplete_cache_message(text)
+    assert failure.classify(text) == "MODEL_CACHE_CORRUPT"
+    assert not failure.is_corrupt_model_file_message(text)
+
+
+def test_real_missing_feature_extractor_config(tmp_path):
+    """Check the classifier against Transformers itself without network or weights."""
+    from transformers.feature_extraction_utils import FeatureExtractionMixin
+
+    tokenizer = tmp_path / "audio_tokenizer"
+    tokenizer.mkdir()
+    # Model configuration is present, but the processor's own config was
+    # omitted by the interrupted download. No weights or network are needed.
+    (tokenizer / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(OSError) as caught:
+        FeatureExtractionMixin.get_feature_extractor_dict(
+            str(tokenizer), local_files_only=True,
+        )
+    assert failure.is_incomplete_cache_message(str(caught.value))
+    assert failure.classify(str(caught.value)) == "MODEL_CACHE_CORRUPT"
+
+
+@pytest.mark.parametrize("text", [
+    "Could not import module 'AutoFeatureExtractor'",
+    "Can't load feature extractor for 'org/model'",
+    "Permission denied: preprocessor_config.json",
+    "Can't load tokenizer for 'org/model'.",
+    "Can't load feature extractor: unsupported configuration",
+])
+def test_feature_extractor_errors_do_not_overmatch(text):
+    """Import, permission and compatibility errors must not trigger cache repair."""
+    assert not failure.is_incomplete_cache_message(text)
+
+
+@pytest.mark.parametrize("offline_flag", ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"])
+def test_missing_feature_extractor_offline_does_not_download(
+    model_manager, monkeypatch, offline_flag,
+):
+    """Each offline switch must prevent downloads and retain an actionable error."""
+    import huggingface_hub
+
+    monkeypatch.setenv(offline_flag, "1")
+    monkeypatch.setattr(
+        huggingface_hub, "snapshot_download",
+        lambda **kw: pytest.fail("offline recovery must not download"),
+    )
+
+    class MissingProcessor:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            """Keep the processor absent to exercise the offline recovery failure."""
+            raise OSError(_FEATURE_EXTRACTOR_SIGNATURE)
+
+    monkeypatch.setattr(model_manager, "_lazy_omnivoice", lambda: MissingProcessor)
+    with pytest.raises(RuntimeError, match="offline mode is enabled") as caught:
+        model_manager._load_model_sync()
+    assert failure.classify(str(caught.value)) == "MODEL_CACHE_CORRUPT"

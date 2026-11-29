@@ -66,7 +66,9 @@ def batch():
 def client(batch):
     app = FastAPI()
     app.include_router(batch.router)
-    return TestClient(app)
+    # Loopback peer so the router's require_admin gate lets these handler tests
+    # through; remote denial is covered by the policy tests.
+    return TestClient(app, client=("127.0.0.1", 50000))
 
 
 @pytest.fixture
@@ -106,11 +108,64 @@ class TestEnqueue:
         job = client.get(f"/batch/jobs/{job_id}").json()
         assert job["langs"] == ["es", "fr", "de"]
 
+    @pytest.mark.parametrize("langs", ["es,../../x", "fr,..\\..\\x", "es,de/../x", "es,C:x"])
+    def test_rejects_language_codes_that_are_not_plain(self, batch, client, fake_video, langs):
+        # Each code names dubbed_{lang}.wav / output_{lang}.mp4 on disk.
+        resp = _enqueue(client, fake_video, langs)
+        assert resp.status_code == 400, resp.text
+        assert not batch._jobs
+
+    @pytest.mark.parametrize("name", ["clip.mp4:stream", "clip.m\\..\\x", "clip.mp4\x01"])
+    def test_rejects_upload_names_with_unusable_extensions(self, batch, client, fake_video, name):
+        resp = client.post(
+            "/batch/enqueue",
+            files={"video": (name, io.BytesIO(fake_video), "video/mp4")},
+            data={"langs": "es", "preserve_bg": "true"},
+        )
+        assert resp.status_code == 415, resp.text
+        assert not batch._jobs
+
     def test_preserves_filename(self, client, fake_video):
         resp = _enqueue(client, fake_video)
         job_id = resp.json()["job_id"]
         job = client.get(f"/batch/jobs/{job_id}").json()
         assert job["filename"] == "test.mp4"
+
+    @pytest.mark.asyncio
+    async def test_upload_is_persisted_in_bounded_chunks(self, batch, tmp_path):
+        class RecordingUpload:
+            def __init__(self):
+                self.read_sizes = []
+                self.remaining = b"video"
+
+            async def read(self, size):
+                self.read_sizes.append(size)
+                chunk, self.remaining = self.remaining[:size], self.remaining[size:]
+                return chunk
+
+        upload = RecordingUpload()
+        destination = tmp_path / "video.mp4"
+        await batch._save_upload(upload, str(destination))
+
+        assert destination.read_bytes() == b"video"
+        assert upload.read_sizes == [batch._UPLOAD_CHUNK_BYTES, batch._UPLOAD_CHUNK_BYTES]
+
+    @pytest.mark.asyncio
+    async def test_failed_upload_removes_partial_file(self, batch, tmp_path):
+        class FailingUpload:
+            calls = 0
+
+            async def read(self, _size):
+                self.calls += 1
+                if self.calls == 1:
+                    return b"partial"
+                raise OSError("upload interrupted")
+
+        destination = tmp_path / "video.mp4"
+        with pytest.raises(OSError, match="upload interrupted"):
+            await batch._save_upload(FailingUpload(), str(destination))
+
+        assert not destination.exists()
 
 
 class TestListJobs:

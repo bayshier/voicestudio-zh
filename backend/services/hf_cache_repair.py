@@ -27,8 +27,10 @@ Conservative by design, repairing STATE rather than chasing one cause:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+import struct
 
 logger = logging.getLogger("omnivoice.hf_cache_repair")
 
@@ -121,6 +123,64 @@ def find_dangling_entries(repo_cache_dir: str) -> list[str]:
     return broken
 
 
+_SAFETENSORS_MAX_HEADER = 100 * 1024 * 1024  # the format's own sanity cap
+
+
+def is_truncated_safetensors(path: str) -> bool:
+    """True when a ``.safetensors`` file is shorter than its own header says.
+
+    A cut-off download (killed app, full disk, antivirus quarantine) leaves a
+    file whose header promises more tensor bytes than exist. transformers
+    memory-maps it and the first read past EOF is not a Python exception: on
+    Windows it is an access violation (0xC0000005) that kills the whole
+    backend mid-load, below anything ``except`` can catch (#3015, #2960,
+    #2957, #2382, #2250). Reading only the 8-byte length prefix and the JSON
+    header is enough to know, so this costs a few KB per file. Anything this
+    cannot parse as safetensors is reported truncated too: it would not load.
+    Never raises.
+    """
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            prefix = fh.read(8)
+            if len(prefix) < 8:
+                return True
+            (header_len,) = struct.unpack("<Q", prefix)
+            if header_len <= 0 or header_len > _SAFETENSORS_MAX_HEADER or 8 + header_len > size:
+                return True
+            header = json.loads(fh.read(header_len))
+        end = 0
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            end = max(end, int(info["data_offsets"][1]))
+        return size < 8 + header_len + end
+    except OSError:
+        return False  # unreadable right now is not evidence of truncation
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return True
+
+
+def find_truncated_weights(root: str) -> list[str]:
+    """Truncated ``.safetensors`` files under ``root`` (a ``snapshots/`` tree
+    or a local checkpoint directory). Dangling links are skipped (they have
+    their own heal). Never raises."""
+    found: list[str] = []
+    try:
+        for dirpath, _dirs, files in os.walk(root, followlinks=False):
+            for name in files:
+                path = os.path.join(dirpath, name)
+                if (
+                    name.lower().endswith(".safetensors")
+                    and os.path.exists(path)
+                    and is_truncated_safetensors(path)
+                ):
+                    found.append(path)
+    except OSError:  # pragma: no cover - defensive
+        pass
+    return found
+
+
 def _force_copy_mode(cache_root: str) -> bool:
     """Best-effort: make huggingface_hub materialize snapshot entries as real
     file COPIES instead of symlinks for the rest of this process.
@@ -154,6 +214,36 @@ def _force_copy_mode(cache_root: str) -> bool:
             "copy-mode repair pass.", e,
         )
         return False
+
+
+def _repo_is_gated(repo_id: str) -> bool:
+    """Whether the catalogue marks ``repo_id`` as Hub-gated, directly or as a
+    dependency of a gated model (the pyannote diarisation entry, for one).
+
+    A gated repository needs the Hugging Face token, which mirrors never
+    receive, so its restore must use the canonical endpoint unless the user
+    explicitly chose a mirror — the same rule every download applies through
+    ``endpoint_race.download_endpoint(gated=...)``. A repository the catalogue
+    does not match to an ungated entry also counts as gated: when the catalog
+    is empty or unreadable the pre-selection behaviour is the only safe one,
+    and an explicitly configured mirror still wins."""
+    try:
+        from services.model_catalogue import KNOWN_MODELS
+        ungated_match = False
+        for model in KNOWN_MODELS:
+            entry_gated = bool(model.get("gated") or model.get("requires_hf_token"))
+            if model.get("repo_id") == repo_id:
+                if entry_gated:
+                    return True
+                ungated_match = True
+            for dependency in model.get("dependencies") or []:
+                if isinstance(dependency, dict) and dependency.get("repo_id") == repo_id:
+                    if entry_gated:
+                        return True
+                    ungated_match = True
+        return not ungated_match
+    except Exception:  # noqa: BLE001 — a catalogue failure must not break the repair
+        return True
 
 
 def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
@@ -190,6 +280,8 @@ def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
         repo_dir = repo_cache_dir(repo_id, cache_root)
         summary["repo_dir"] = repo_dir
         broken = find_dangling_entries(repo_dir)
+        truncated = find_truncated_weights(os.path.join(repo_dir, "snapshots"))
+        broken += [p for p in truncated if p not in broken]
         summary["found"] = len(broken)
         if not broken:
             summary["ok"] = True  # nothing broken → nothing to do
@@ -212,7 +304,7 @@ def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
         # Resolve the exact revision before deleting even a broken pointer. An
         # unreviewed repository can never turn cache repair into a mutable-
         # branch network fetch.
-        from services.hf_revisions import installed_revision
+        from services.hf_revisions import installed_revision, settle_install_pending
         revision = installed_revision(repo_id, cache_root)
 
         def _remove(paths: list[str]) -> int:
@@ -231,6 +323,16 @@ def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
                     )
             return n
 
+        # The cut-off bytes live in blobs/; hub trusts a blob that already
+        # exists, so it must go too or the restore would be a no-op.
+        blobs_dir = os.path.realpath(os.path.join(repo_dir, "blobs"))
+        for path in truncated:
+            target = os.path.realpath(path)
+            if os.path.dirname(target) == blobs_dir:
+                try:
+                    os.remove(target)
+                except OSError as rm_err:
+                    logger.warning("could not remove truncated blob %s: %s", target, rm_err)
         summary["removed"] = _remove(broken)
         if summary["removed"] == 0:
             summary["error"] = "broken entries could not be removed"
@@ -243,9 +345,21 @@ def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
             "revision": revision,
             "cache_dir": cache_root,
         }
-        endpoint = os.environ.get("HF_ENDPOINT")
+        # Explicit endpoint (HF_ENDPOINT / pref) wins; otherwise the automatic
+        # endpoint selection's cached pick applies (services.endpoint_race).
+        # A Hub-gated repository needs the HF token, which mirrors never
+        # receive, so its restore uses the canonical endpoint unless the user
+        # explicitly chose a mirror — the same rule every download applies.
+        try:
+            from services import endpoint_race
+            endpoint = endpoint_race.download_endpoint(gated=_repo_is_gated(repo_id))
+        except Exception:  # endpoint resolution must never break the repair
+            endpoint = os.environ.get("HF_ENDPOINT")
         if endpoint:
             dl_kwargs["endpoint"] = endpoint
+        from services.hf_auth import token_for_endpoint
+        if token_for_endpoint(endpoint, None) is False:
+            dl_kwargs["token"] = False  # a mirror never receives the HF token
         snapshot_download(**dl_kwargs)  # nosec B615 -- installed immutable revision
         summary["restored"] = True
 
@@ -254,6 +368,7 @@ def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
         # mode and repair once more so real files land in the snapshot.
         still_broken = find_dangling_entries(repo_dir)
         if not still_broken:
+            settle_install_pending(repo_id, revision, cache_root, fetch_kwargs=dl_kwargs)
             summary["ok"] = True
             summary["outcome"] = "healed_with_links"
             logger.info(
@@ -284,6 +399,7 @@ def repair_repo_cache(repo_id: str, cache_dir: str | None = None) -> dict:
                 "after the copy-mode repair"
             )
             return summary
+        settle_install_pending(repo_id, revision, cache_root, fetch_kwargs=dl_kwargs)
         summary["ok"] = True
         summary["outcome"] = "healed_with_copies"
         logger.info(

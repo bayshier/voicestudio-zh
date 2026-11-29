@@ -40,14 +40,17 @@ def profiles_client(tmp_path, monkeypatch):
     yield TestClient(_main.app, client=("127.0.0.1", 50002))
 
 
-def test_clone_profile_save_sanitizes_instruct(profiles_client):
+def test_clone_profile_instruct_is_generation_safe(profiles_client):
     """The 400-on-every-use class recurred THREE times via clients that
-    bypassed the frontend filter; the server-side save heal was gated to
-    design-kind. Clone-kind saves must be generation-safe too."""
+    bypassed the frontend filter. Saves now keep Style text as typed (#4474)
+    so free-form engines get the prose; tag-only OmniVoice must still never
+    see an instruct its validator rejects, because every OmniVoice call runs
+    the stored text through ``tag_safe_instruct`` (#4054)."""
+    prose = "please read this in a very dramatic movie-trailer way!!"
     r = profiles_client.post("/profiles", data={
         "name": "poisoned clone",
         "kind": "clone",
-        "instruct": "please read this in a very dramatic movie-trailer way!!",
+        "instruct": prose,
     }, files={"ref_audio": ("ref.wav", _FAKE_AUDIO, "audio/wav")})
     assert r.status_code == 200, r.text
     pid = r.json()["id"]
@@ -57,10 +60,12 @@ def test_clone_profile_save_sanitizes_instruct(profiles_client):
             "SELECT instruct FROM voice_profiles WHERE id=?", (pid,)
         ).fetchone()
     persisted = row["instruct"] or ""
-    from omnivoice.utils.voice_design import sanitize_instruct
-    assert persisted == sanitize_instruct(persisted), (
-        "persisted clone instruct is not validator-safe — the #550/#594 class is open again"
-    )
+    assert persisted == prose
+    from omnivoice.models.omnivoice import _resolve_instruct
+    from services.instruct_safety import tag_safe_instruct
+    rendered = tag_safe_instruct(persisted)
+    if rendered:
+        _resolve_instruct(rendered)  # raises ValueError if OmniVoice would 400
 
 
 # ── Class 5: reinstall inherits a stale env file ─────────────────────────────
@@ -97,7 +102,7 @@ def test_safe_replace_same_device(tmp_path):
     src.write_text("payload")
     dst.write_text("old")
     safe_replace(str(src), str(dst))
-    assert dst.read_text() == "payload" and not src.exists()
+    assert dst.read_text(encoding="utf-8") == "payload" and not src.exists()
 
 
 def test_safe_replace_falls_back_on_exdev(tmp_path, monkeypatch):
@@ -194,11 +199,25 @@ def test_generate_timeout_env_floor_respected(monkeypatch):
 def test_user_env_drops_read_only_path(tmp_path, monkeypatch):
     """An existing directory on a read-only mount passes isdir but fails on
     first real use — validation must probe actual write capability."""
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        pytest.skip("root writes anywhere; the probe cannot fail")
     ro = tmp_path / "readonly-cache"
     ro.mkdir()
     ro.chmod(0o500)
+    # Verify the premise instead of assuming it. `chmod(0o500)` makes a
+    # directory unwritable on POSIX; on Windows it only toggles a read-only
+    # FILE attribute and does not stop a file being created inside, so the
+    # scenario cannot be built there at all and the probe correctly reports
+    # the directory as usable. Root (and anything holding CAP_DAC_OVERRIDE)
+    # writes through the mode bits for the same reason. Probing for it covers
+    # every such host, including ones no explicit check would name.
+    try:
+        probe = ro / ".writable-probe"
+        probe.touch()
+        probe.unlink()
+    except OSError:
+        pass  # genuinely unwritable — the test can do its work
+    else:
+        ro.chmod(0o700)
+        pytest.skip("this host writes into a mode-0500 directory; no read-only path to test")
     env_file = tmp_path / "env"
     env_file.write_text(f"OMNIVOICE_CACHE_DIR={ro}\n")
     monkeypatch.delenv("OMNIVOICE_CACHE_DIR", raising=False)
