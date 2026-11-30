@@ -1,7 +1,9 @@
-"""The runtime app version must come from package metadata, not a stale literal
-(prevents the recurring "0.4.0"/"0.2.7" drift — Greptile #145)."""
+"""The runtime app version must come from this checkout, not a stale cache.
+
+A checkout declares its version in pyproject.toml; the installed metadata is a
+cache that a skipped re-sync leaves behind, so it is only the fallback.
+"""
 import re
-from importlib.metadata import version
 
 from core.version import APP_VERSION
 
@@ -10,61 +12,115 @@ def test_app_version_is_semver():
     assert re.match(r"^\d+\.\d+\.\d+", APP_VERSION), APP_VERSION
 
 
-def test_app_version_matches_installed_package_metadata():
-    # In any synced env the package is installed; APP_VERSION must equal it
-    # (i.e. it's read from pyproject, not hardcoded).
-    assert APP_VERSION == version("omnivoice")
+def test_app_version_matches_the_checkout_not_a_stale_install():
+    """A venv whose metadata lags ``pyproject.toml`` must not change the reported version.
 
-
-def test_tauri_version_derives_from_package_json():
-    """tauri.conf.json must NOT carry its own version literal — it derives from
-    package.json (Tauri v2 ``"version": "../package.json"``). package.json is the
-    single source of truth; a re-hardcoded literal here is exactly the drift that
-    shipped a 0.3.6 bundle calling itself 0.3.5."""
-    import json
+    The old test compared ``APP_VERSION`` with ``importlib.metadata.version``,
+    which is the same source when the package is installed, so it could never
+    catch the drift it was written for: a checkout bumped without a re-sync kept
+    reporting the old version.
+    """
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
-    tauri_conf = json.loads((root / "frontend/src-tauri/tauri.conf.json").read_text())
-    assert tauri_conf["version"] == "../package.json", (
-        "tauri.conf.json must derive its version from package.json "
-        f'(expected "../package.json", got {tauri_conf["version"]!r})'
+    pyproject = re.search(
+        r'(?m)^version\s*=\s*"([^"]+)"',
+        (root / "pyproject.toml").read_text(encoding="utf-8"),
+    ).group(1)
+    assert APP_VERSION == pyproject, (
+        f"the backend reports {APP_VERSION!r} while this checkout declares {pyproject!r}"
     )
 
 
-def test_all_version_files_in_lockstep():
-    """``frontend/package.json`` is the SINGLE SOURCE OF TRUTH for the app
-    version: vite injects ``__APP_VERSION__`` from it (first-run footer + every
-    bug report), and tauri.conf.json reads its bundle version from it
-    (``"version": "../package.json"``).
+def test_installed_metadata_is_only_a_fallback(monkeypatch):
+    """The checkout wins, then the installed metadata, then the literal."""
+    import core.version as version_module
 
-    The other three declarations are toolchain-required CI-guarded mirrors —
-    Cargo.toml + pyproject.toml (cargo/uv need a literal) and
+    # Both present and different: the checkout decides. Without this the test
+    # would pass on a runner whose metadata happens to match the checkout.
+    monkeypatch.setattr(version_module, "_source_version", lambda: "1.2.3")
+    monkeypatch.setattr(version_module, "_installed_version", lambda: "9.9.9")
+    assert version_module._resolve_version() == "1.2.3"
+
+    monkeypatch.setattr(version_module, "_source_version", lambda: None)
+    assert version_module._resolve_version() == "9.9.9"
+
+    monkeypatch.setattr(version_module, "_installed_version", lambda: None)
+    assert version_module._resolve_version() == version_module._FALLBACK_VERSION
+
+
+def test_an_unreadable_manifest_falls_through_to_metadata(monkeypatch, tmp_path):
+    """A pyproject that cannot be decoded must not stop `core.version` importing."""
+    import core.version as version_module
+
+    broken = tmp_path / "pyproject.toml"
+    broken.write_bytes(b'\xff\xfeversion = "9.9.9"')
+    monkeypatch.setattr(version_module, "_installed_version", lambda: "8.8.8")
+
+    class _BrokenPath:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        @staticmethod
+        def resolve() -> "_BrokenPath":
+            return _BrokenPath()
+
+        @property
+        def parents(self) -> tuple:
+            return (tmp_path,)
+
+    monkeypatch.setattr(version_module, "Path", _BrokenPath)
+    assert version_module._resolve_version() == "8.8.8"
+
+
+def test_all_version_files_in_lockstep():
+    """The root ``package.json`` is the SINGLE SOURCE OF TRUTH for the app
+    version: Electron's builder reads it and Vite injects ``__APP_VERSION__``.
+
+    The maintained toolchain-required CI-guarded mirrors are pyproject.toml and
     backend/core/version.py's ``_FALLBACK_VERSION`` (the frozen-backend last
-    resort, whose drift to "0.3.5" is why the v0.3.6 build reported 0.3.5). The
-    release.yml version-bump job bumps the canonical and these mirrors together;
-    catch any drift here in CI.
+    resort). Archived Tauri manifests stay frozen at their final release.
     """
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
 
+    # Every read names utf-8: these files carry em dashes, and a bare
+    # read_text() decodes in the locale code page, so this guard could not run
+    # at all on a Chinese, Japanese or Korean Windows
+    # (tests/test_repo_data_locale_decoding.py).
     def _toml_version(p: Path) -> str:
-        return re.search(r'(?m)^version\s*=\s*"([^"]+)"', p.read_text()).group(1)
+        return re.search(
+            r'(?m)^version\s*=\s*"([^"]+)"', p.read_text(encoding="utf-8")
+        ).group(1)
 
     def _named_literal(p: Path, name: str) -> str:
-        return re.search(rf'(?m)^{name}\s*=\s*"([^"]+)"', p.read_text()).group(1)
+        return re.search(
+            rf'(?m)^{name}\s*=\s*"([^"]+)"', p.read_text(encoding="utf-8")
+        ).group(1)
 
     import json
 
-    canonical = json.loads((root / "frontend/package.json").read_text())["version"]
+    canonical = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
     mirrors = {
         "pyproject.toml": _toml_version(root / "pyproject.toml"),
-        "Cargo.toml": _toml_version(root / "frontend/src-tauri/Cargo.toml"),
         "core/version.py": _named_literal(root / "backend/core/version.py", "_FALLBACK_VERSION"),
     }
     drifted = {k: v for k, v in mirrors.items() if v != canonical}
     assert not drifted, f"version mirrors drifted from package.json={canonical!r}: {drifted}"
+
+
+def test_release_policy_requires_owner_approved_manual_bumps():
+    """The maintained mirrors follow an owner-approved bump, never an automatic one."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    constitution = (root / "CLAUDE.md").read_text(encoding="utf-8")
+    release_guide = (root / "docs/RELEASING.md").read_text(encoding="utf-8")
+
+    assert "main is always **latest release + 1 patch**" not in constitution
+    assert "Version bumps are manual and happen only when the owner asks" in constitution
+    assert "Version bumps are manual and require owner approval" in release_guide
 
 
 def test_fallback_version_resolves_to_pyproject():
@@ -77,17 +133,52 @@ def test_fallback_version_resolves_to_pyproject():
 
     root = Path(__file__).resolve().parents[1]
     pyproject = re.search(
-        r'(?m)^version\s*=\s*"([^"]+)"', (root / "pyproject.toml").read_text()
+        r'(?m)^version\s*=\s*"([^"]+)"',
+        (root / "pyproject.toml").read_text(encoding="utf-8"),
     ).group(1)
     assert _fallback_version() == pyproject
 
 
-def test_frozen_build_collects_package_metadata():
-    """backend.spec must copy_metadata('omnivoice') so the frozen backend reads
-    its real version via importlib.metadata instead of the fallback literal."""
+def test_ios_app_reads_the_full_version():
+    # CFBundleShortVersionString is X.Y.Z only; About and licence receipts must show
+    # the root version like Android's versionName (AppVersion.full).
+    from pathlib import Path
+    sources = (Path(__file__).resolve().parents[1] / "mobile/ios/VoiceStudio").rglob("*.swift")
+    offenders = [p.name for p in sources if "CFBundleShortVersionString" in p.read_text(encoding="utf-8")]
+    assert not offenders
+
+
+def test_a_foreign_pyproject_above_the_install_is_ignored(monkeypatch, tmp_path):
+    """An install nested in another project must not report that project's version."""
+    import core.version as version_module
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "someone-elses-app"\nversion = "7.7.7"\n', encoding="utf-8"
+    )
+
+    class _NestedPath:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def resolve(self) -> "_NestedPath":
+            return self
+
+        @property
+        def parents(self) -> tuple:
+            return (tmp_path,)
+
+    monkeypatch.setattr(version_module, "Path", _NestedPath)
+    assert version_module._source_version() is None
+
+
+def test_unsearchable_manifest_path_falls_back_instead_of_raising(monkeypatch, tmp_path) -> None:
+    """`Path.is_file()` re-raises PermissionError for some paths; that must not abort the import."""
     from pathlib import Path
 
-    spec = (Path(__file__).resolve().parents[1] / "backend.spec").read_text()
-    assert (
-        "copy_metadata('omnivoice')" in spec or 'copy_metadata("omnivoice")' in spec
-    ), "backend.spec must copy_metadata('omnivoice') (frozen-build version reporting)"
+    import core.version as version_module
+
+    def _denied(_self) -> bool:
+        raise PermissionError("not searchable")
+
+    monkeypatch.setattr(Path, "is_file", _denied)
+    assert version_module._source_version() is None

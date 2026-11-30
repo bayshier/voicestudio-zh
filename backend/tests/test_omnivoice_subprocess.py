@@ -27,10 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from services.subprocess_backend import (
-    RECV_TIMEOUT_S,
-    SubprocessBackend,
-)
+from services.subprocess_backend import RECV_TIMEOUT_S, SubprocessBackend
 from services.tts_backend import OmniVoiceBackend, get_backend_class, list_backends
 from engines.omnivoice_subprocess import (
     OmniVoiceMPSSubprocessBackend,
@@ -73,6 +70,10 @@ while True:
         sys.exit(0)
     elif op == "synthesize":
         t = m.get("text", "")
+        if t == "ERROR":
+            _send({"op": "error", "stage": "synthesize", "message": "bad model",
+                   "traceback": "Traceback: useful child frame"})
+            continue
         if t == "CRASH":
             os._exit(137)
         if t == "HANG":
@@ -113,6 +114,221 @@ def _use_stub(monkeypatch, stub_path):
         OmniVoiceSubprocessBackend, "sidecar_script",
         classmethod(lambda cls: stub_path),
     )
+
+
+def test_reference_asr_hang_is_killed_and_next_request_recovers(monkeypatch, tmp_path):
+    """Run the actual child dispatcher with a wedged native-ASR stand-in."""
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import asr_backend, tts_backend
+
+    marker = tmp_path / "entered-asr"
+    script = tmp_path / "reference_child.py"
+    script.write_text(
+        "import importlib.util, sys, time, types\n"
+        f"spec = importlib.util.spec_from_file_location('child', {str(Path(sidecar.__file__).resolve())!r})\n"
+        "child = importlib.util.module_from_spec(spec); spec.loader.exec_module(child)\n"
+        "def transcribe(path, *, release_after=False):\n"
+        "    if path == 'hang.wav':\n"
+        f"        open({str(marker)!r}, 'w').write('entered')\n"
+        "        while True: time.sleep(0.1)\n"
+        "    return 'Reference words.'\n"
+        "sys.modules['omnivoice.utils.audio'] = types.SimpleNamespace(CLONE_REF_TEXT_MAX_SECONDS=20)\n"
+        "sys.modules['services.tts_backend'] = types.SimpleNamespace(reference_duration_s=lambda _: 1, has_unresolved_clone_prompt=lambda *a, **k: False, generate_with_cached_ref=lambda model, **kw: model.generate(**kw))\n"
+        "sys.modules['services.asr_backend'] = types.SimpleNamespace(transcribe_reference=transcribe)\n"
+        "child._load_model = lambda _: types.SimpleNamespace(generate=lambda **kw: [None], sampling_rate=24000)\n"
+        "child._tensor_to_pcm_b64 = lambda *args: ('AAAAAA==' if args[-1] == 'f32le' else 'AAA=', 24000, 1)\n"
+        "sys.exit(child.main())\n"
+    )
+    _use_stub(monkeypatch, script)
+    monkeypatch.setattr(tts_backend, "reference_duration_s", lambda _: 1)
+    def forbidden_parent_asr(_path):
+        pytest.fail("ASR ran in the API process outside the killable child")
+    monkeypatch.setattr(asr_backend, "transcribe_reference", forbidden_parent_asr)
+    monkeypatch.setattr(OmniVoiceSubprocessBackend, "recv_timeout_s", property(lambda _: 1.0))
+    backend = OmniVoiceSubprocessBackend()
+    try:
+        with pytest.raises(RuntimeError, match="sidecar sent nothing"):
+            backend.generate("hello", ref_audio="hang.wav")
+        assert marker.exists(), "test must reach ASR before timing out"
+        assert backend._proc is None or backend._proc.poll() is not None
+        assert backend.generate("hello", ref_audio="okay.wav").shape[-1] == 1
+    finally:
+        backend.shutdown()
+
+
+def test_sidecar_synthesis_encodes_a_reference_once_per_sidecar(monkeypatch, tmp_path):
+    """Repeat requests reuse the cached clone prompt instead of re-selecting.
+
+    Without it a long reference reloads the passage-selection Whisper on
+    every line, and that phase alone can outlast the recv deadline.
+    """
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import tts_backend
+
+    ref = tmp_path / "voice.wav"
+    ref.write_bytes(b"RIFF")
+    encodes, generated = [], []
+
+    class Model:
+        sampling_rate = 24_000
+
+        def create_voice_clone_prompt(self, ref_audio, ref_text=None, preprocess_prompt=True):
+            encodes.append(ref_audio)
+            return object()
+
+        def generate(self, **kw):
+            generated.append(kw)
+            return [None]
+
+    model = Model()
+    monkeypatch.setattr(sidecar, "_load_model", lambda _stdout: model)
+    monkeypatch.setattr(sidecar, "_tensor_to_pcm_b64", lambda *a, **k: ("AAA=", 24_000, 1))
+    monkeypatch.setattr(sidecar, "_send", lambda *_a, **_k: None)
+    monkeypatch.setattr(tts_backend, "reference_duration_s", lambda _p: 73.0)
+    # A disk hit would skip create_voice_clone_prompt and falsify the count.
+    monkeypatch.setenv("OMNIVOICE_PROMPT_DISK_CACHE", "0")
+    tts_backend.clear_clone_prompt_cache()
+    try:
+        for line in ("one", "two", "three"):
+            sidecar._handle_synthesize({"text": line, "ref_audio": str(ref)}, None)
+    finally:
+        tts_backend.clear_clone_prompt_cache()
+
+    assert len(encodes) == 1
+    assert all("voice_clone_prompt" in kw and "ref_audio" not in kw for kw in generated)
+
+
+def test_sidecar_asks_for_the_reference_recognizer_to_be_released(monkeypatch, tmp_path):
+    """Ranking a long reference loads a recognizer beside the TTS model; the
+    sidecar must have it unloaded before synthesis (8 GB unified memory)."""
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import tts_backend
+
+    ref = tmp_path / "long.wav"
+    ref.write_bytes(b"RIFF")
+    seen = {}
+
+    def fake_generate(_model, **kw):
+        seen.update(kw)
+        return [None]
+
+    monkeypatch.setattr(sidecar, "_load_model", lambda _stdout: type("M", (), {"sampling_rate": 24_000})())
+    monkeypatch.setattr(sidecar, "_tensor_to_pcm_b64", lambda *a, **k: ("AAA=", 24_000, 1))
+    monkeypatch.setattr(sidecar, "_send", lambda *_a, **_k: None)
+    monkeypatch.setattr(tts_backend, "reference_duration_s", lambda _p: 73.0)
+    monkeypatch.setattr(tts_backend, "generate_with_cached_ref", fake_generate)
+
+    sidecar._handle_synthesize({"text": "hi", "ref_audio": str(ref)}, None)
+
+    assert seen["release_reference_asr"] is True
+
+
+def test_sidecar_short_reference_without_transcript_is_encoded_once(monkeypatch, tmp_path):
+    """A short reference whose transcript cannot be resolved must not reload
+    the model's own ASR on every line: it takes the cached-prompt path too."""
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import asr_backend, tts_backend
+
+    ref = tmp_path / "short.wav"
+    ref.write_bytes(b"RIFF")
+    encodes, generated = [], []
+
+    class Model:
+        sampling_rate = 24_000
+
+        def create_voice_clone_prompt(self, ref_audio, ref_text=None, preprocess_prompt=True):
+            encodes.append(ref_audio)
+            return object()
+
+        def generate(self, **kw):
+            generated.append(kw)
+            return [None]
+
+    model = Model()
+    monkeypatch.setattr(sidecar, "_load_model", lambda _stdout: model)
+    monkeypatch.setattr(sidecar, "_tensor_to_pcm_b64", lambda *a, **k: ("AAA=", 24_000, 1))
+    monkeypatch.setattr(sidecar, "_send", lambda *_a, **_k: None)
+    monkeypatch.setattr(tts_backend, "reference_duration_s", lambda _p: 5.0)
+    asr_calls = []
+    monkeypatch.setattr(
+        asr_backend, "transcribe_reference",
+        lambda *_a, **_k: asr_calls.append(1),  # returns None: no words found
+    )
+    recognizers = ["installed-none"]
+    monkeypatch.setattr(tts_backend, "_reference_asr_identity", lambda: recognizers[0])
+    # A disk hit would skip create_voice_clone_prompt and falsify the count.
+    monkeypatch.setenv("OMNIVOICE_PROMPT_DISK_CACHE", "0")
+    tts_backend.clear_clone_prompt_cache()
+
+    def speak(line):
+        sidecar._handle_synthesize({"text": line, "ref_audio": str(ref)}, None)
+
+    try:
+        for line in ("one", "two", "three"):
+            speak(line)
+        assert len(encodes) == 1
+        assert all("voice_clone_prompt" in kw and "ref_audio" not in kw for kw in generated)
+        # Only the first request tries the recognizer, and only once: the
+        # prompt build must not repeat the sidecar's unsuccessful pre-pass.
+        # Once the prompt is cached, later lines never load it again.
+        assert len(asr_calls) == 1
+
+        # The user installs or selects another recognizer: it gets its turn
+        # (the stale prompt is not trusted), and when it also finds no words
+        # the cached prompt is reused and trusted again for the new chain.
+        # Its single empty attempt runs before the prompt-cache hit and is not
+        # repeated on the way to that hit.
+        recognizers[0] = "newly-selected"
+        speak("four")
+        assert len(asr_calls) == 2
+        assert len(encodes) == 1
+        speak("five")
+        assert len(asr_calls) == 2
+    finally:
+        tts_backend.clear_clone_prompt_cache()
+
+
+def test_sidecar_keeps_retrying_a_recognizer_that_errors(monkeypatch, tmp_path):
+    """Only a recognition that completed without words may be remembered: an
+    error is transient, so the recognizer is tried again on the next line."""
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import asr_backend, tts_backend
+
+    ref = tmp_path / "flaky.wav"
+    ref.write_bytes(b"RIFF")
+    encodes, asr_calls = [], []
+
+    class Model:
+        sampling_rate = 24_000
+
+        def create_voice_clone_prompt(self, ref_audio, ref_text=None, preprocess_prompt=True):
+            encodes.append(ref_audio)
+            return object()
+
+        def generate(self, **kw):
+            return [None]
+
+    def failing_transcribe(*_a, **_k):
+        asr_calls.append(1)
+        raise RuntimeError("recognizer crashed")
+
+    model = Model()
+    monkeypatch.setattr(sidecar, "_load_model", lambda _stdout: model)
+    monkeypatch.setattr(sidecar, "_tensor_to_pcm_b64", lambda *a, **k: ("AAA=", 24_000, 1))
+    monkeypatch.setattr(sidecar, "_send", lambda *_a, **_k: None)
+    monkeypatch.setattr(tts_backend, "reference_duration_s", lambda _p: 5.0)
+    monkeypatch.setattr(tts_backend, "_reference_asr_identity", lambda: "installed-none")
+    monkeypatch.setattr(asr_backend, "transcribe_reference", failing_transcribe)
+    monkeypatch.setenv("OMNIVOICE_PROMPT_DISK_CACHE", "0")
+    tts_backend.clear_clone_prompt_cache()
+    try:
+        for line in ("one", "two", "three"):
+            sidecar._handle_synthesize({"text": line, "ref_audio": str(ref)}, None)
+    finally:
+        tts_backend.clear_clone_prompt_cache()
+
+    assert len(asr_calls) == 3  # the sidecar pre-pass, once on every line
+    assert len(encodes) == 1    # the prompt itself is still reused
 
 
 # ── registry + isolation ───────────────────────────────────────────────────
@@ -158,6 +374,69 @@ def test_engine_catalogue_reports_effective_mps_isolation(monkeypatch):
 
     row = next(item for item in list_backends() if item["id"] == "omnivoice")
     assert row["isolation_mode"] == "subprocess"
+
+
+def _catalogue_host(monkeypatch, family, registry):
+    from core.device_caps import HostCaps
+    from services import tts_backend
+
+    families = (family,) if family == "cpu" else (family, "cpu")
+    monkeypatch.setattr(tts_backend, "_REGISTRY", registry)
+    monkeypatch.setattr(
+        "core.device_caps.detect_host_caps",
+        lambda: HostCaps(family=family, available_families=families),
+    )
+    monkeypatch.setattr(
+        OmniVoiceSubprocessBackend,
+        "is_available",
+        classmethod(lambda cls: (True, "sidecar healthy")),
+    )
+
+
+def test_mps_public_inventory_has_one_omnivoice_identity(monkeypatch):
+    registry = {
+        "omnivoice": OmniVoiceBackend,
+        "omnivoice-subprocess": OmniVoiceSubprocessBackend,
+    }
+    _catalogue_host(monkeypatch, "mps", registry)
+
+    public_ids = tuple(item["id"] for item in list_backends())
+    internal_ids = tuple(item["id"] for item in list_backends(include_hidden=True))
+
+    assert public_ids == ("omnivoice",)
+    assert internal_ids == tuple(registry)
+    assert get_backend_class("omnivoice") is OmniVoiceMPSSubprocessBackend
+    assert get_backend_class("omnivoice-subprocess") is OmniVoiceSubprocessBackend
+
+
+def test_active_routing_preserves_hidden_mps_compatibility_id(monkeypatch):
+    from services import tts_backend
+
+    _catalogue_host(
+        monkeypatch,
+        "mps",
+        {"omnivoice-subprocess": OmniVoiceSubprocessBackend},
+    )
+    monkeypatch.setattr(tts_backend, "active_backend_id", lambda: "omnivoice-subprocess")
+    route = tts_backend.active_routing()
+    assert route is not None
+    assert route["engine"] == "omnivoice-subprocess"
+    assert (route["available"], route["effective_device"]) == (True, "mps")
+    assert (route["routing_status"], route["routing_reason"]) == ("accelerated", None)
+
+
+@pytest.mark.parametrize(
+    "family",
+    [pytest.param("cuda", id="nvidia"), pytest.param("cpu", id="software")],
+)
+def test_non_mps_inventory_does_not_suppress_compatibility_choice(monkeypatch, family):
+    entries = {
+        "omnivoice": OmniVoiceBackend,
+        "omnivoice-subprocess": OmniVoiceSubprocessBackend,
+    }
+    _catalogue_host(monkeypatch, family, entries)
+    visible = {row["id"]: row for row in list_backends()}
+    assert visible.keys() == entries.keys()
 
 
 def test_mps_startup_does_not_preload_native_model(monkeypatch):
@@ -227,12 +506,14 @@ class _PlainBackend(SubprocessBackend):
         return ["multi"]
 
 
-def test_base_default_recv_timeout_is_60s():
-    # A subclass that does NOT override keeps the conservative default, so the
-    # existing subprocess engines (IndexTTS, dots.tts, ...) are byte-identical.
-    assert SubprocessBackend.recv_timeout_s == RECV_TIMEOUT_S == 60.0
-    assert _PlainBackend().recv_timeout_s == 60.0
+def test_base_generate_deadline_is_the_generate_constant_not_the_ping_budget():
+    from services.subprocess_backend import GENERATE_RECV_TIMEOUT_S
 
+    assert GENERATE_RECV_TIMEOUT_S == 600.0
+    assert _PlainBackend.recv_timeout_s == GENERATE_RECV_TIMEOUT_S
+    assert _PlainBackend().recv_timeout_s == GENERATE_RECV_TIMEOUT_S
+    assert SubprocessBackend.recv_timeout_s == GENERATE_RECV_TIMEOUT_S
+    assert RECV_TIMEOUT_S == 60.0
 
 def test_sidecar_spawn_delegates_all_containment_to_nested_owner(monkeypatch, tmp_path):
     from services import subprocess_backend as backend_module
@@ -273,6 +554,42 @@ def test_omnivoice_subprocess_recv_timeout_overrides_default():
     assert b.recv_timeout_s == 300.0  # aligns with the generate budget
 
 
+def test_omnivoice_subprocess_has_longer_spawn_budget_than_other_sidecars():
+    assert _PlainBackend.spawn_ready_timeout_s == 30.0
+    assert OmniVoiceSubprocessBackend.spawn_ready_timeout_s == 120.0
+
+
+def test_spawn_uses_backend_specific_ready_timeout(monkeypatch, tmp_path):
+    _use_stub(monkeypatch, tmp_path / "unused.py")
+    backend = OmniVoiceSubprocessBackend()
+    observed = []
+
+    class StubProcess:
+        stderr = io.BytesIO()
+
+        @staticmethod
+        def poll():
+            return None
+
+    monkeypatch.setattr(
+        "services.subprocess_backend.spawn_owned",
+        lambda *_args, **_kwargs: StubProcess(),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_recv_with_timeout",
+        lambda timeout: observed.append(timeout) or {"op": "ready"},
+    )
+    monkeypatch.setattr("services.subprocess_backend._ensure_reaper_running", lambda: None)
+
+    try:
+        backend._spawn()
+    finally:
+        backend._proc = None
+
+    assert observed == [120.0]
+
+
 def test_omnivoice_subprocess_recv_timeout_env_override(monkeypatch):
     monkeypatch.setenv("OMNIVOICE_SIDECAR_RECV_TIMEOUT_S", "120")
     assert OmniVoiceSubprocessBackend().recv_timeout_s == 120.0
@@ -282,6 +599,189 @@ def test_omnivoice_subprocess_recv_timeout_floors_at_30s(monkeypatch):
     # A misconfigured tiny value must still leave time for a real handshake.
     monkeypatch.setenv("OMNIVOICE_SIDECAR_RECV_TIMEOUT_S", "1")
     assert OmniVoiceSubprocessBackend().recv_timeout_s == 30.0
+
+
+def test_subprocess_sidecar_timeout_error_message(monkeypatch):
+    """When a sidecar hits its receive timeout, generate() must report the
+    timeout and deadline rather than describing a generic pipe-closed crash (#2103)."""
+    b = _PlainBackend()
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+    b._proc = _FakeProc()
+    monkeypatch.setattr(b, "_send", lambda msg: None)
+
+    def fake_recv_timeout(timeout_s):
+        b._last_recv_timed_out = True
+        return None
+
+    monkeypatch.setattr(b, "_recv_with_timeout", fake_recv_timeout)
+    monkeypatch.setattr(b, "_reap_unusable_process", lambda proc: None)
+
+    with pytest.raises(RuntimeError) as exc:
+        b.generate("hello")
+    assert "600s" in str(exc.value)
+    assert "stopped it" in str(exc.value)
+    b._proc = None
+
+
+def test_subprocess_sidecar_initial_empty_crash_reports_pipe_closed(monkeypatch):
+    """When a sidecar process terminates without timing out, generate() reports pipe closure (#2103)."""
+    b = _PlainBackend()
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+    b._proc = _FakeProc()
+    monkeypatch.setattr(b, "_send", lambda msg: None)
+
+    def fake_recv_crash(timeout_s):
+        b._last_recv_timed_out = False
+        return None
+
+    monkeypatch.setattr(b, "_recv_with_timeout", fake_recv_crash)
+    monkeypatch.setattr(b, "_reap_unusable_process", lambda proc: None)
+
+    with pytest.raises(RuntimeError) as exc:
+        b.generate("hello")
+    assert "sidecar closed pipe mid-generate" in str(exc.value)
+    b._proc = None
+
+
+def test_subprocess_engine_timeouts_raised():
+    """All large subprocess TTS engines must declare generous timeouts rather
+    than inheriting the 60s class default (#2103)."""
+    from engines.confucius4 import Confucius4Backend
+    from engines.dots_tts import DotsTTSBackend
+    from engines.moss_tts_v15 import MossTTSV15Backend
+    from engines.supertonic3.backend import Supertonic3Backend
+
+    assert Confucius4Backend().recv_timeout_s >= 300.0
+    assert DotsTTSBackend().recv_timeout_s >= 300.0
+    assert MossTTSV15Backend().recv_timeout_s >= 300.0
+    assert Supertonic3Backend().recv_timeout_s >= 300.0
+
+
+def test_subprocess_engine_timeout_env_overrides(monkeypatch):
+    """Subprocess TTS engines honor their engine-specific receive timeout env overrides (#2103)."""
+    from engines.confucius4 import Confucius4Backend
+    from engines.dots_tts import DotsTTSBackend
+    from engines.moss_tts_v15 import MossTTSV15Backend
+    from engines.supertonic3.backend import Supertonic3Backend
+
+    monkeypatch.setenv("OMNIVOICE_CONFUCIUS4_RECV_TIMEOUT_S", "1200")
+    monkeypatch.setenv("OMNIVOICE_DOTS_TTS_RECV_TIMEOUT_S", "1000")
+    monkeypatch.setenv("OMNIVOICE_MOSS_TTS_V15_RECV_TIMEOUT_S", "1100")
+    monkeypatch.setenv("OMNIVOICE_SUPERTONIC3_RECV_TIMEOUT_S", "500")
+
+    assert Confucius4Backend().recv_timeout_s == 1200.0
+    assert DotsTTSBackend().recv_timeout_s == 1000.0
+    assert MossTTSV15Backend().recv_timeout_s == 1100.0
+    assert Supertonic3Backend().recv_timeout_s == 500.0
+
+
+def test_subprocess_asr_recv_timeout_env_override(monkeypatch):
+    """SubprocessASRBackend.recv_timeout_s honors OMNIVOICE_ASR_RECV_TIMEOUT_S
+    and safely rejects non-finite, malformed, zero, or negative inputs (#2103)."""
+    from pathlib import Path
+    from services.subprocess_asr import SubprocessASRBackend
+
+    class _FakeASR(SubprocessASRBackend):
+        id = "fake-asr"
+        display_name = "fake-asr"
+        gpu_compat = ("cuda", "mps", "cpu")
+
+        @classmethod
+        def is_available(cls): return True, "ok"
+        @classmethod
+        def venv_python(cls): return Path(sys.executable)
+        @classmethod
+        def sidecar_script(cls): return Path("fake")
+
+    b = _FakeASR()
+    assert b.recv_timeout_s == 600.0
+
+    # Valid override
+    monkeypatch.setenv("OMNIVOICE_ASR_RECV_TIMEOUT_S", "750")
+    assert b.recv_timeout_s == 750.0
+
+    # Malformed value falls back to default
+    monkeypatch.setenv("OMNIVOICE_ASR_RECV_TIMEOUT_S", "not-a-number")
+    assert b.recv_timeout_s == 600.0
+
+    # Non-finite values fall back to default
+    for invalid in ("nan", "inf", "-inf"):
+        monkeypatch.setenv("OMNIVOICE_ASR_RECV_TIMEOUT_S", invalid)
+        assert b.recv_timeout_s == 600.0
+
+    # Zero or negative values clamped to 30.0 minimum
+    for low in ("0", "-10", "15"):
+        monkeypatch.setenv("OMNIVOICE_ASR_RECV_TIMEOUT_S", low)
+        assert b.recv_timeout_s == 30.0
+
+
+def test_subprocess_asr_timeout_error_message(monkeypatch):
+    """SubprocessASRBackend.transcribe() raises actionable timeout guidance when watchdog fires (#2103)."""
+    from pathlib import Path
+    from services.subprocess_asr import SubprocessASRBackend
+
+    class _FakeASR(SubprocessASRBackend):
+        id = "fake-asr"
+        display_name = "fake-asr"
+        gpu_compat = ("cuda", "mps", "cpu")
+
+        @classmethod
+        def is_available(cls): return True, "ok"
+        @classmethod
+        def venv_python(cls): return Path(sys.executable)
+        @classmethod
+        def sidecar_script(cls): return Path("fake")
+
+    class _FakeProc:
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+        def kill(self): pass
+        def terminate(self): pass
+
+    b = _FakeASR()
+    b._proc = _FakeProc()
+    monkeypatch.setattr(b, "_spawn", lambda: None)
+    monkeypatch.setattr(b, "_send", lambda msg: None)
+
+    def fake_recv_timeout(timeout_s):
+        b._last_recv_timed_out = True
+        return None
+
+    monkeypatch.setattr(b, "_recv_with_timeout", fake_recv_timeout)
+    monkeypatch.setattr(b, "shutdown", lambda: None)
+    monkeypatch.setattr("services.model_manager.running_on_gpu_pool", lambda: True)
+
+    with pytest.raises(RuntimeError) as exc:
+        b.transcribe("test.wav")
+    assert "fake-asr ASR sidecar exceeded receive timeout" in str(exc.value)
+    assert "OMNIVOICE_ASR_RECV_TIMEOUT_S" in str(exc.value)
+
+
+def test_generate_timeout_s_coordinates_with_engine_recv_timeout():
+    """Outer generation timeout must coordinate with engine sidecar timeout with bounded grace (#2103)."""
+    from services.model_manager import generate_timeout_s
+
+    class _SlowEngine:
+        recv_timeout_s = 900.0
+
+    # With 900s sidecar timeout, outer budget must include at least 5s grace (>= 905s).
+    budget = generate_timeout_s("short text", engine=_SlowEngine())
+    assert budget >= 905.0
+
+    class _FastEngine:
+        recv_timeout_s = 60.0
+
+    # For fast engines, the default GPU/CPU budget still applies as the floor.
+    budget_fast = generate_timeout_s("short text", engine=_FastEngine(), execution_device="cuda")
+    assert budget_fast >= 300.0
 
 
 # ── roundtrip via the stub sidecar ─────────────────────────────────────────
@@ -346,7 +846,17 @@ def test_mps_proxy_survives_fatal_child_exit_and_recovers(stub_sidecar, monkeypa
     try:
         with pytest.raises(RuntimeError, match="backend is still running"):
             b.generate("CRASH")
-        assert b._proc is not None and b._proc.poll() is not None
+        assert b._proc is not None
+        # The child called os._exit; the parent raised the moment its pipe hit
+        # EOF, which is BEFORE the OS has reaped the process. Asserting poll()
+        # on the next line is a race the test happened to win on Linux and lost
+        # every time on Windows. Wait for the death instead of assuming it has
+        # already been observed — the claim is that the child is gone, not that
+        # it is gone within one instruction.
+        deadline = time.monotonic() + 5
+        while b._proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert b._proc.poll() is not None, "the crashed sidecar never died"
         assert b.generate("ok").shape[1] == 24000
     finally:
         b.shutdown()
@@ -396,6 +906,114 @@ def test_generate_does_not_deadlock_when_called_on_gpu_pool_worker(stub_sidecar,
         assert tensor.shape[1] == 24000
     finally:
         b.shutdown()
+
+
+def test_sidecar_traceback_is_preserved_in_backend_log(stub_sidecar, monkeypatch, caplog):
+    _use_stub(monkeypatch, stub_sidecar)
+    b = OmniVoiceSubprocessBackend()
+    try:
+        with caplog.at_level("ERROR"), pytest.raises(
+            RuntimeError, match="sidecar synthesize error: bad model"
+        ):
+            b.generate("ERROR")
+        assert "Traceback: useful child frame" in caplog.text
+    finally:
+        b.shutdown()
+
+
+def test_cached_model_load_emits_periodic_heartbeats(monkeypatch):
+    """A slow cached MPS load has no HF progress events but is still alive."""
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import model_manager
+    from utils import hf_progress
+
+    frames = []
+
+    class FakeTorch:
+        float16 = object()
+
+    class FakeOmniVoice:
+        @classmethod
+        def from_pretrained(cls, *_args, **_kwargs):
+            time.sleep(0.06)
+            return object()
+
+    monkeypatch.setattr(sidecar, "_model", None)
+    monkeypatch.setattr(sidecar, "_LOAD_HEARTBEAT_S", 0.01)
+    monkeypatch.setattr(sidecar, "_send", lambda _stream, frame: frames.append(frame))
+    monkeypatch.setattr(model_manager, "_lazy_torch", lambda: FakeTorch())
+    monkeypatch.setattr(model_manager, "_lazy_omnivoice", lambda: FakeOmniVoice)
+    monkeypatch.setattr(model_manager, "resolve_omnivoice_checkpoint", lambda: "cached")
+    monkeypatch.setattr(model_manager, "get_best_device", lambda: "mps")
+    monkeypatch.setattr(model_manager, "should_preload_tts_asr", lambda: False)
+    monkeypatch.setattr(hf_progress, "register_listener", lambda _listener: 1)
+    monkeypatch.setattr(hf_progress, "unregister_listener", lambda _listener_id: None)
+
+    sidecar._load_model(object())
+
+    loading = [frame for frame in frames if frame.get("stage") == "loading_model"]
+    assert loading[0]["percent"] == 0
+    assert loading[-1]["percent"] == 100
+    assert len(loading) >= 3, "cached model load went silent between 0% and 100%"
+
+
+def test_load_heartbeat_never_reports_less_after_completion(monkeypatch):
+    """Heartbeats after the 100% frame report 100, and every load frame is
+    built and sent under the progress lock, so a stale snapshot cannot be
+    sent after completion (flaky on Windows CI before)."""
+    import threading
+
+    from engines.omnivoice_subprocess import main as sidecar
+    from services import model_manager
+    from utils import hf_progress
+
+    frames = []
+    completed = threading.Event()
+    late_heartbeat = threading.Event()
+
+    class FakeTorch:
+        float16 = object()
+
+    class FakeOmniVoice:
+        @classmethod
+        def from_pretrained(cls, *_args, **_kwargs):
+            return object()
+
+    def send(_stream, frame):
+        if frame.get("stage") == "loading_model":
+            assert sidecar._PROGRESS_LOCK.locked(), "progress frame sent outside the lock"
+        frames.append(frame)
+        if frame.get("percent") == 100 and not completed.is_set():
+            completed.set()
+        elif completed.is_set():
+            late_heartbeat.set()
+
+    construct = sidecar._construct_model
+
+    def construct_then_wait(stdout, progress):
+        model = construct(stdout, progress)
+        # Keep the heartbeat context open until one fires after completion.
+        assert late_heartbeat.wait(5), "no heartbeat fired after completion"
+        return model
+
+    monkeypatch.setattr(sidecar, "_model", None)
+    monkeypatch.setattr(sidecar, "_LOAD_HEARTBEAT_S", 0.01)
+    monkeypatch.setattr(sidecar, "_send", send)
+    monkeypatch.setattr(sidecar, "_construct_model", construct_then_wait)
+    monkeypatch.setattr(model_manager, "_lazy_torch", lambda: FakeTorch())
+    monkeypatch.setattr(model_manager, "_lazy_omnivoice", lambda: FakeOmniVoice)
+    monkeypatch.setattr(model_manager, "resolve_omnivoice_checkpoint", lambda: "cached")
+    monkeypatch.setattr(model_manager, "get_best_device", lambda: "mps")
+    monkeypatch.setattr(model_manager, "should_preload_tts_asr", lambda: False)
+    monkeypatch.setattr(hf_progress, "register_listener", lambda _listener: 1)
+    monkeypatch.setattr(hf_progress, "unregister_listener", lambda _listener_id: None)
+
+    sidecar._load_model(object())
+
+    loading = [frame["percent"] for frame in frames if frame.get("stage") == "loading_model"]
+    done = loading.index(100)
+    assert len(loading) > done + 1
+    assert all(percent == 100 for percent in loading[done:])
 
 
 def test_sidecar_forwards_native_controls_and_applies_seed(monkeypatch):
@@ -487,3 +1105,163 @@ def test_generation_proxy_forwards_native_controls_and_seed():
         "class_temperature": 0.8,
         "seed": 321,
     })]
+
+
+def test_timeout_reaps_captured_process_before_recv_returns(monkeypatch):
+    import threading
+
+    class Process:
+        def __init__(self):
+            self.killed = threading.Event()
+            self.reaped = False
+            self.wait_entered = threading.Event()
+            self.release_wait = threading.Event()
+
+        def kill(self):
+            self.killed.set()  # EOF may arrive before the process is reaped.
+
+        def wait(self, timeout):
+            assert timeout is not None
+            self.wait_entered.set()
+            assert self.release_wait.wait(2)
+            self.reaped = True
+            return -9
+
+    proc = Process()
+    backend = OmniVoiceSubprocessBackend()
+    backend._proc = proc
+
+    def recv():
+        assert proc.killed.wait(2)
+        return None
+
+    monkeypatch.setattr(backend, '_recv', recv)
+    returned = threading.Event()
+    results = []
+
+    def receive():
+        results.append(backend._recv_with_timeout(0.01))
+        returned.set()
+
+    reader = threading.Thread(target=receive)
+    reader.start()
+    try:
+        assert proc.wait_entered.wait(2)
+        assert not returned.wait(0.05), "EOF must not release the caller before process cleanup"
+    finally:
+        proc.release_wait.set()
+        reader.join(2)
+        backend._proc = None
+    assert not reader.is_alive()
+    assert returned.is_set()
+    assert results == [None]
+    assert proc.reaped
+
+
+def test_timeout_never_kills_a_replacement_process(monkeypatch):
+    from unittest.mock import Mock
+    import services.subprocess_backend as module
+
+    class ManualTimer:
+        def __init__(self, _timeout, callback, args=()):
+            self.callback = lambda: callback(*args)
+            self.daemon = False
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+        def join(self):
+            pass
+
+    timers = []
+    def timer(*args, **kwargs):
+        result = ManualTimer(*args, **kwargs)
+        timers.append(result)
+        return result
+
+    monkeypatch.setattr(module.threading, 'Timer', timer)
+    backend = OmniVoiceSubprocessBackend()
+    original, replacement = Mock(), Mock()
+    backend._proc = original
+
+    def recv():
+        backend._proc = replacement
+        timers[0].callback()
+        return None
+
+    monkeypatch.setattr(backend, '_recv', recv)
+    try:
+        backend._recv_with_timeout(1)
+        original.kill.assert_called_once()
+        replacement.kill.assert_not_called()
+    finally:
+        backend._proc = None
+
+
+@pytest.mark.parametrize("failure", ["wait", "kill"])
+def test_timeout_quarantine_blocks_reuse_and_retains_cleanup_handle(failure):
+    class StuckProcess:
+        stdin = None
+        def __init__(self):
+            self.exited = False
+            self.kill_calls = 0
+        def poll(self):
+            return 0 if self.exited else None
+        def kill(self):
+            self.kill_calls += 1
+            if failure == "kill" and not self.exited:
+                raise PermissionError("kill failed")
+        def terminate(self):
+            pass
+        def wait(self, timeout):
+            if not self.exited:
+                raise subprocess.TimeoutExpired("stuck-sidecar", timeout)
+            return 0
+
+    backend = OmniVoiceSubprocessBackend()
+    proc = StuckProcess()
+    backend._proc = proc
+    try:
+        backend._timeout_kill(proc)
+        with pytest.raises(RuntimeError, match="still stopping"):
+            backend._spawn()
+        backend.shutdown()
+        # Even after shutdown clears the current slot, ownership survives;
+        # retry must not silently start a second process next to this one.
+        before = proc.kill_calls
+        with pytest.raises(RuntimeError, match="still stopping"):
+            backend._spawn()
+        assert proc.kill_calls > before
+    finally:
+        proc.exited = True
+        backend.shutdown()
+
+
+def test_timeout_quarantine_does_not_clear_or_kill_replacement():
+    from unittest.mock import Mock
+    backend = OmniVoiceSubprocessBackend()
+    original = Mock()
+    original.wait.side_effect = subprocess.TimeoutExpired("old-sidecar", 2)
+    replacement = Mock()
+    replacement.poll.return_value = None
+    backend._proc = replacement
+    try:
+        backend._timeout_kill(original)
+        with pytest.raises(RuntimeError, match="still stopping"):
+            backend._spawn()
+        assert backend._proc is replacement
+        replacement.kill.assert_not_called()
+        # Once the captured owner is reaped, reuse of the healthy replacement
+        # is allowed without starting or terminating another process.
+        original.wait.side_effect = None
+        original.wait.return_value = 0
+        backend._spawn()
+        assert backend._proc is replacement
+        replacement.kill.assert_not_called()
+    finally:
+        original.wait.side_effect = None
+        backend._proc = None
+        backend.shutdown()

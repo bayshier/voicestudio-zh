@@ -1,14 +1,17 @@
 name: 🐛 缺陷报告
-description: 某些功能工作不正常或崩溃（首次运行/安装问题请改用安装模板）。
+description: 某些功能表现不正确或发生崩溃（首次运行/安装问题请改用安装模板）。
 title: "[Bug] "
-labels: ["bug", "triage"]
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢帮助改进 VoiceStudio！🎙️
+        感谢你帮助改进 VoiceStudio！🎙️
 
-        **最快的修复路径：** **设置 → 关于 → “保存诊断包”** 会生成一个 zip（自检 + 近期错误 + 脱敏后的日志尾部）——把它拖到这个 issue 上，下面大多数环境问题就会自动得到解答。无界面环境：`python backend/main.py --diagnose`（加 `--deep` 可试载引擎）。
+        **最快的修复路径：** **设置 → 关于 → “保存诊断包”** 会生成一个
+        zip（自检结果 + 最近错误 + 已脱敏的日志尾部）——把它拖到本 issue 上，
+        下面大部分环境问题都会自动得到答案。
+        无界面模式：`python backend/main.py --diagnose`（加 `--deep` 会试载引擎）。
   - type: checkboxes
     id: preflight
     attributes:
@@ -23,7 +26,7 @@ body:
     attributes:
       label: 发生了什么？
       description: 请清晰描述这个缺陷，如有请附上确切的错误文本 / 提示信息。
-      placeholder: "点击“生成”后语音克隆失败，提示 '…'。"
+      placeholder: "我点击“生成”后，语音克隆失败并提示 '…'。"
     validations:
       required: true
   - type: textarea

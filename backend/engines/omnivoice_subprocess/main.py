@@ -30,10 +30,13 @@ handshake even on a cold filesystem.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import logging
 import os
 import struct
 import sys
+import threading
 import traceback
 
 # Mirrors backend/services/subprocess_backend.py::MAX_FRAME_BYTES (T-02-01).
@@ -55,6 +58,40 @@ _GEN_KW_ALLOWLIST = (
 )
 
 _model = None
+_SEND_LOCK = threading.Lock()
+# Orders progress snapshots with their transmission: a heartbeat must not read
+# a percent, pause, and send it after a newer value (100 included) went out.
+_PROGRESS_LOCK = threading.Lock()
+_LOAD_HEARTBEAT_S = 5.0
+
+
+@contextlib.contextmanager
+def _heartbeating(stdout, stage: str, progress: dict | None = None):
+    """Send {"op":"progress"} every few seconds while the body runs.
+
+    The parent re-arms its recv watchdog on every frame, so slow-but-alive work
+    (imports on a cold disk, reference transcription, a long synthesis) is not
+    killed as a silent wedge (#4228). Stage "loading_model" also counts as
+    cold-load evidence for the parent's GPU-pool clock; "generating" does not.
+    """
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(_LOAD_HEARTBEAT_S):
+            with _PROGRESS_LOCK:
+                _send(stdout, {
+                    "op": "progress",
+                    "stage": stage,
+                    "percent": (progress or {}).get("percent", 0),
+                })
+
+    thread = threading.Thread(target=beat, name=f"omnivoice-{stage}-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 # ── wire protocol ─────────────────────────────────────────────────────────
@@ -62,9 +99,12 @@ _model = None
 
 def _send(stream, obj: dict) -> None:
     body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-    stream.write(struct.pack("!I", len(body)))
-    stream.write(body)
-    stream.flush()
+    # Progress callbacks and the cold-load heartbeat can write from different
+    # threads. Keep each frame atomic or their header/body pairs can interleave.
+    with _SEND_LOCK:
+        stream.write(struct.pack("!I", len(body)))
+        stream.write(body)
+        stream.flush()
 
 
 def _recv(stream):
@@ -86,7 +126,11 @@ def _recv(stream):
 def _measure_vram_mb() -> float:
     """This sidecar's own GPU memory in MB. 0 on CPU. Never raises."""
     try:
-        import torch
+        # A ping must stay cheap: importing torch here can take a long time on a cold
+        # start (#2837). Until the model has loaded, nothing is allocated.
+        torch = sys.modules.get("torch")
+        if torch is None:
+            return 0.0
         if torch.cuda.is_available():
             return round(torch.cuda.memory_allocated() / (1024 ** 2), 1)
         mps = getattr(torch.backends, "mps", None)
@@ -109,13 +153,92 @@ def _ensure_backend_on_path() -> None:
         sys.path.insert(0, root)
 
 
+def _prefetch_weights(checkpoint: str, stop: threading.Event) -> None:
+    """Read the installed checkpoint's weight files so the kernel caches them.
+
+    The ~8 s of torch/transformers imports leave the disk idle, and on a cold
+    cache the 3 GB of weights are read serially right after. Reading them
+    during the imports overlaps the two. Installed files only; never downloads,
+    never raises, and stops as soon as the real load starts.
+    """
+    try:
+        if os.path.isdir(checkpoint):
+            root = checkpoint
+        else:
+            from huggingface_hub import snapshot_download  # noqa: PLC0415
+
+            from services.omnivoice_checkpoint import omnivoice_pin_kwargs  # noqa: PLC0415
+
+            # None only for an uncurated custom repo; installed files only.
+            revision = omnivoice_pin_kwargs(checkpoint).get("revision")
+            root = snapshot_download(checkpoint, revision=revision, local_files_only=True)
+        for folder, _dirs, names in os.walk(root):
+            for name in sorted(names):
+                if not name.endswith(".safetensors"):
+                    continue
+                with open(os.path.join(folder, name), "rb", buffering=0) as handle:
+                    while not stop.is_set() and handle.read(8 * 1024 * 1024):
+                        pass
+            if stop.is_set():
+                return
+    except Exception:  # noqa: BLE001 - a warm-up hint must never fail a synthesis
+        return
+
+
+@contextlib.contextmanager
+def _skip_unused_heavy_imports():
+    """Keep transformers from importing sklearn and torchvision.
+
+    transformers imports sklearn (an assisted-decoding helper) and torchvision
+    (image utils) whenever they are installed. Speech synthesis uses neither,
+    and together they cost ~2 s of every cold start. They are blocked only for
+    the omnivoice import, then unblocked, so later code can still import them.
+
+    transformers decides once per process whether each optional package is
+    installed and caches the answer. If it is already imported (the reference
+    ASR probe imports it before a clone without reference text), it may have
+    cached "installed" and would then import a blocked stub and fail every
+    later synthesis, so nothing is blocked in that case (#3551).
+    """
+    if "transformers" in sys.modules:
+        yield
+        return
+    blocked = [m for m in ("sklearn", "torchvision") if m not in sys.modules]
+    for module in blocked:
+        sys.modules[module] = None
+    try:
+        yield
+    finally:
+        for module in blocked:
+            if sys.modules.get(module, False) is None:
+                del sys.modules[module]
+
+
+def _guard_tokenizer_fallback(repo_id: str) -> None:
+    """Allow the Hub fallback tokenizer only when the parent confirmed acceptance."""
+    if os.environ.get("OMNIVOICE_TOKENIZER_FALLBACK_ACCEPTED") != "1":
+        raise RuntimeError(
+            f"The licence for {repo_id} has not been accepted. Accept it in "
+            "Model Catalogue, then retry."
+        )
+
+
 def _load_model(stdout):
     """Cold-construct the OmniVoice model, reusing the parent's load path."""
-    global _model
     if _model is not None:
         return _model
+    progress = {"percent": 0}
+    # Heartbeat across the WHOLE cold load, imports and weight prefetch
+    # included: those used to be silent, and on a slow Windows disk they alone
+    # could outlast the parent's recv deadline (#4228).
+    with _heartbeating(stdout, "loading_model", progress):
+        return _construct_model(stdout, progress)
 
-    _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 0})
+
+def _construct_model(stdout, progress: dict):
+    global _model
+    with _PROGRESS_LOCK:
+        _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 0})
 
     _ensure_backend_on_path()
     # Reuse the parent's own load primitives (same interpreter): the checkpoint
@@ -128,6 +251,10 @@ def _load_model(stdout):
         resolve_omnivoice_checkpoint,
         should_preload_tts_asr,
     )
+    from services.omnivoice_checkpoint import (  # noqa: PLC0415
+        omnivoice_asr_pin_kwargs,
+        omnivoice_pin_kwargs,
+    )
     from utils.hf_progress import register_listener, unregister_listener  # noqa: PLC0415
 
     # Forward real HF download/weight progress so the parent's recv loop keeps
@@ -136,27 +263,49 @@ def _load_model(stdout):
     def _on_progress(ev):
         pct = ev.get("pct", 0.0)
         if pct:
-            _send(stdout, {"op": "progress", "stage": "loading_model",
-                           "percent": min(round(pct * 100), 99)})
+            with _PROGRESS_LOCK:
+                progress["percent"] = min(round(pct * 100), 99)
+                _send(stdout, {"op": "progress", "stage": "loading_model",
+                               "percent": progress["percent"]})
 
-    torch = _lazy_torch()
-    OmniVoice = _lazy_omnivoice()
     checkpoint = resolve_omnivoice_checkpoint()
+    stop_prefetch = threading.Event()
+    threading.Thread(
+        target=_prefetch_weights,
+        args=(checkpoint, stop_prefetch),
+        name="omnivoice-weight-prefetch",
+        daemon=True,
+    ).start()
+    torch = _lazy_torch()
+    with _skip_unused_heavy_imports():
+        OmniVoice = _lazy_omnivoice()
     device = get_best_device()
+    from omnivoice.utils.dtype import tts_dtype_name
+
     preload_asr = should_preload_tts_asr()
 
+    stop_prefetch.set()
     lid = register_listener(_on_progress)
     try:
         _model = OmniVoice.from_pretrained(
-            checkpoint, device_map=device, dtype=torch.float16, load_asr=preload_asr,
+            checkpoint, device_map=device,
+            dtype=getattr(torch, tts_dtype_name(device)), load_asr=preload_asr,
+            tokenizer_fallback_guard=_guard_tokenizer_fallback,
+            **omnivoice_pin_kwargs(checkpoint),
+            **{f"asr_{k}": v for k, v in omnivoice_asr_pin_kwargs().items()},
         )
     finally:
         unregister_listener(lid)
-    _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 100})
+    # Record completion before announcing it: the heartbeat thread repeats
+    # progress["percent"] until the load context exits, and a stale 0 sent
+    # after this frame would move the reported progress backwards.
+    with _PROGRESS_LOCK:
+        progress["percent"] = 100
+        _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 100})
     return _model
 
 
-def _tensor_to_pcm_b64(audio, sample_rate: int) -> tuple[str, int, int]:
+def _tensor_to_pcm_b64(audio, sample_rate: int, audio_format="s16le") -> tuple[str, int, int]:
     """Convert a torch waveform tensor (1, N) in [-1, 1] to base64 int16 PCM."""
     import numpy as np
 
@@ -169,7 +318,10 @@ def _tensor_to_pcm_b64(audio, sample_rate: int) -> tuple[str, int, int]:
         # not a downmix but a destroyed waveform. (#1328)
         arr = arr.mean(axis=int(np.argmin(arr.shape)))
     arr = np.clip(arr, -1.0, 1.0)
-    pcm = (arr * 32767.0).astype(np.int16).tobytes()
+    if audio_format not in ("s16le", "f32le"):
+        raise ValueError("Unsupported audio transport format")
+    pcm = (arr.astype("<f4").tobytes() if audio_format == "f32le"
+           else (arr * 32767.0).astype("<i2").tobytes())
     return base64.b64encode(pcm).decode("ascii"), int(sample_rate), int(arr.shape[0])
 
 
@@ -179,10 +331,40 @@ def _handle_synthesize(msg: dict, stdout) -> None:
     if not text or not isinstance(text, str):
         raise ValueError("synthesize: missing or non-string 'text'")
 
-    model = _load_model(stdout)
-
     ref_audio = msg.get("ref_audio") or None
     ref_text = msg.get("ref_text") or None
+    # Outcome of the transcription below when it ran and found nothing, so the
+    # cached-prompt path does not run the same recognizers a second time.
+    reference_asr = None
+    if isinstance(ref_audio, str) and not (ref_text or "").strip():
+        # Keep native ASR inside the same killable process and synthesize
+        # deadline as TTS, rather than holding the API's GPU worker forever.
+        _ensure_backend_on_path()
+        from omnivoice.utils.audio import CLONE_REF_TEXT_MAX_SECONDS
+        from services.tts_backend import (
+            has_unresolved_clone_prompt,
+            reference_duration_s,
+        )
+
+        duration = reference_duration_s(ref_audio)
+        if (duration is None or duration <= CLONE_REF_TEXT_MAX_SECONDS) and not (
+            has_unresolved_clone_prompt(ref_audio, msg.get("preprocess_prompt", True))
+        ):
+            from services.asr_backend import transcribe_reference
+
+            ref_text = None
+            try:
+                # Loads a Whisper model: silent for minutes on a cold disk. Not
+                # a "loading_model" stage: the parent credits that as cold-load
+                # progress, and a stalled transcription must not earn it.
+                with _heartbeating(stdout, "reference_asr"):
+                    ref_text = transcribe_reference(ref_audio, release_after=True)
+                reference_asr = None if ref_text else "empty"
+            except Exception:  # noqa: BLE001 — preserve installed-only model fallback
+                reference_asr = "failed"
+                logging.getLogger(__name__).warning("reference transcript resolution failed")
+
+    model = _load_model(stdout)
     gen_kw = {k: msg[k] for k in _GEN_KW_ALLOWLIST if k in msg}
 
     seed = msg.get("seed")
@@ -191,16 +373,37 @@ def _handle_synthesize(msg: dict, stdout) -> None:
 
         torch.manual_seed(int(seed))
 
-    audios = model.generate(
-        text=text, ref_audio=ref_audio, ref_text=ref_text, **gen_kw
-    )
+    # One reference encode per sidecar lifetime, not per request: a long
+    # reference otherwise reloads the passage-selection Whisper on every
+    # line, and on 8 GB Macs that phase alone can outlast the recv deadline.
+    # Any reference still without a transcript takes this path, whatever its
+    # length: when resolution found no words, plain generate() would load the
+    # model's own ASR and (now) release it again on every line.
+    untranscribed = isinstance(ref_audio, str) and not (ref_text or "").strip()
+    # The first synthesis also pays one-time kernel compilation / warm-up; keep
+    # proving liveness so a slow render is not mistaken for a hang (#4228).
+    with _heartbeating(stdout, "generating"):
+        if untranscribed:
+            _ensure_backend_on_path()
+            from services.tts_backend import generate_with_cached_ref  # noqa: PLC0415
+
+            audios = generate_with_cached_ref(
+                model, text=text, ref_audio=ref_audio, ref_text=None,
+                release_reference_asr=True, reference_asr=reference_asr, **gen_kw,
+            )
+        else:
+            audios = model.generate(
+                text=text, ref_audio=ref_audio, ref_text=ref_text, **gen_kw
+            )
     audio = audios[0] if isinstance(audios, (list, tuple)) else audios
     sample_rate = int(getattr(model, "sampling_rate", OMNIVOICE_SAMPLE_RATE))
 
-    pcm_b64, sr, n_samples = _tensor_to_pcm_b64(audio, sample_rate)
+    audio_format = msg.get("audio_format", "s16le")
+    pcm_b64, sr, n_samples = _tensor_to_pcm_b64(audio, sample_rate, audio_format)
     _send(stdout, {
         "op": "audio",
         "audio_pcm_b64": pcm_b64,
+        "audio_format": audio_format,
         "sample_rate": sr,
         "n_samples": n_samples,
     })

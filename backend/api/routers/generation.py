@@ -1,5 +1,5 @@
+import json
 import os
-import io
 import re
 import uuid
 import time
@@ -8,29 +8,215 @@ import asyncio
 import tempfile
 import contextlib
 import logging
+from collections import OrderedDict
+import weakref
+
+from core.render_trace import timed as _render_timed
 import threading
 import traceback
-from typing import Optional
-from fastapi import APIRouter, File, Form, UploadFile, HTTPException
-from fastapi.responses import StreamingResponse
+from pathlib import Path
+from typing import Annotated, Optional, Literal
+from fastapi import APIRouter, File, Form, UploadFile, HTTPException, Depends, Request, Query
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 import sqlite3
+from api.dependencies import require_admin, require_consumer
 from core.db import db_conn, ensure_schema
 from core.config import OUTPUTS_DIR, VOICES_DIR
+from core.path_security import contained_join
 import functools
 from services.model_manager import (
-    get_model, _gpu_pool, run_on_gpu_pool_guarded, GpuJobTimeoutError,
+    get_model, run_on_gpu_pool_guarded, GpuJobTimeoutError,
     GpuPoolBusyError,
 )
+from services.generation_audio import save_generation_wav
+# Compatibility export used by archetype previews and the gallery renderer.
 from services.audio_io import _safe_torchaudio_save
+from services.reference_transcript import (
+    is_legacy_cut_transcript,
+    strip_script_markup,
+    take_reference_transcript,
+)
 from services.binary_preflight import InvalidBinaryError
+from services.model_acceptance import ModelLicenceNotAccepted
 from core import event_bus
+from core.failure import ReferenceTranscriptRequiredError
+from core.render_trace import call as trace_call
 from core.logging_utils import log_safe
-from omnivoice.utils.voice_design import heal_design_instruct
+from core.browser_guard import reject_cross_site_get
+from core.scrub import scrub_text
 
 router = APIRouter()
 logger = logging.getLogger("omnivoice.generate")
+
+# A URL can be fetched repeatedly (including the MCP readiness probe). Cache
+# the encoded bytes by WAV version, and coordinate misses per WAV so a slow
+# render cannot block cache hits or unrelated audio.
+_OGG_CACHE_LIMIT = 32 * 1024 * 1024
+_ogg_cache: OrderedDict[tuple[str, int, int, int], bytes] = OrderedDict()
+_ogg_cache_bytes = 0
+_ogg_state_lock = threading.Lock()
+_ogg_encode_locks = weakref.WeakValueDictionary()
+
+
+@router.get('/audio/{audio_id}/quality')
+def generated_audio_quality(audio_id: str):
+    """Analyze a generated WAV locally, off the async event loop."""
+    from services.audio_quality import analyze_audio
+
+    if not re.fullmatch(r'[0-9a-f]{8}', audio_id):
+        raise HTTPException(status_code=404, detail='Audio file not found')
+    path = _safe_output_path(f'{audio_id}.wav')
+    if path is None or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail='Audio file not found')
+    try:
+        return analyze_audio(path)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=422, detail='Audio analysis unavailable') from None
+
+
+def _ogg_cache_key(path: str) -> tuple[str, int, int, int]:
+    info = os.stat(path)
+    return path, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _cached_ogg(key: tuple[str, int, int, int]) -> bytes | None:
+    with _ogg_state_lock:
+        encoded = _ogg_cache.get(key)
+        if encoded is not None:
+            _ogg_cache.move_to_end(key)
+        return encoded
+
+
+# Encoded audio routes return bytes, not JSON; say so in the OpenAPI contract.
+def _binary_audio(media_type: str) -> dict:
+    return {
+        "response_class": Response,
+        "responses": {
+            200: {"content": {media_type: {"schema": {"type": "string", "format": "binary"}}}},
+        },
+    }
+
+
+async def _static_output_fallback(request: Request, name: str):
+    """Serve ``name`` from OUTPUTS_DIR exactly as the ``/audio`` mount would.
+
+    The encode routes below match every ``/audio/<anything>.mp3|ogg|opus`` and
+    so shadow the static mount; names that are not a generated 8-hex id (for
+    example ``audiobook_<job>.mp3``) are handed back to the same
+    traversal-safe, header-hardened StaticFiles implementation."""
+    from core.safe_static import SafeMediaFiles
+
+    scope = dict(request.scope)
+    scope["method"] = "HEAD" if request.method == "HEAD" else "GET"
+    return await SafeMediaFiles(directory=OUTPUTS_DIR).get_response(name, scope)
+
+
+@router.get(
+    "/audio/{audio_id}.ogg",
+    dependencies=[Depends(reject_cross_site_get)],
+    **_binary_audio("audio/ogg"),
+)
+@router.get(
+    "/audio/{audio_id}.opus",
+    dependencies=[Depends(reject_cross_site_get)],
+    **_binary_audio("audio/ogg"),
+)
+async def generated_ogg_opus(audio_id: str, request: Request):
+    """Serve the same render as /audio/<id>.wav, encoded as Ogg/Opus."""
+    if not re.fullmatch(r"[0-9a-f]{8}", audio_id):
+        ext = request.url.path.rsplit(".", 1)[-1]
+        return await _static_output_fallback(request, f"{audio_id}.{ext}")
+    path = _safe_output_path(f"{audio_id}.wav")
+    if path is None:
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    try:
+        key = _ogg_cache_key(path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Audio file not found") from None
+    encoded = _cached_ogg(key)
+    if encoded is not None:
+        return Response(encoded, media_type="audio/ogg")
+
+    with _ogg_state_lock:
+        encode_lock = _ogg_encode_locks.get(key)
+        if encode_lock is None:
+            encode_lock = asyncio.Lock()
+            _ogg_encode_locks[key] = encode_lock
+    async with encode_lock:
+        try:
+            if _ogg_cache_key(path) != key:
+                return await generated_ogg_opus(audio_id, request)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Audio file not found") from None
+        encoded = _cached_ogg(key)
+        if encoded is None:
+            from services.audio_io import encode_ogg_opus
+            try:
+                encoded = await encode_ogg_opus(path)
+            except asyncio.TimeoutError as exc:
+                logger.warning("Ogg/Opus encoding timed out")
+                raise HTTPException(
+                    status_code=503, detail="Ogg/Opus encoding timed out; try again later"
+                ) from exc
+            except RuntimeError as exc:
+                logger.warning("Ogg/Opus encoding failed: %s", log_safe(exc))
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if len(encoded) <= _OGG_CACHE_LIMIT:
+                global _ogg_cache_bytes
+                with _ogg_state_lock:
+                    while _ogg_cache_bytes + len(encoded) > _OGG_CACHE_LIMIT:
+                        _ogg_cache_bytes -= len(_ogg_cache.popitem(last=False)[1])
+                    _ogg_cache[key] = encoded
+                    _ogg_cache_bytes += len(encoded)
+    return Response(encoded, media_type="audio/ogg")
+
+
+
+@router.get(
+    "/audio/{audio_id}.mp3",
+    dependencies=[Depends(reject_cross_site_get)],
+    **_binary_audio("audio/mpeg"),
+)
+async def generated_mp3(audio_id: str, request: Request):
+    """Serve the same render as /audio/<id>.wav, encoded as MP3 for export.
+
+    Unlike Ogg/Opus this is a one-shot download, so it is not cached."""
+    if not re.fullmatch(r"[0-9a-f]{8}", audio_id):
+        return await _static_output_fallback(request, f"{audio_id}.mp3")
+    path = _safe_output_path(f"{audio_id}.wav")
+    if path is None or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    from services.audio_io import encode_mp3
+    try:
+        encoded = await encode_mp3(path)
+    except asyncio.TimeoutError as exc:
+        logger.warning("MP3 encoding timed out")
+        raise HTTPException(
+            status_code=503, detail="MP3 encoding timed out; try again later"
+        ) from exc
+    except RuntimeError as exc:
+        logger.warning("MP3 encoding failed: %s", log_safe(exc))
+        raise HTTPException(
+            status_code=503,
+            detail=f"{scrub_text(str(exc))}. Check ffmpeg in Settings → Audio tools, then try again.",
+        ) from exc
+    return Response(encoded, media_type="audio/mpeg")
+
+# Same containers POST /profiles stores for a clone reference. /generate used
+# to write every upload with suffix=".wav"; pydub then passes -f wav to ffmpeg,
+# so an MP3/M4A/WebM one-shot clip failed to decode while a saved voice of the
+# same file worked.
+_REF_UPLOAD_EXTS = frozenset({
+    ".wav", ".mp3", ".m4a", ".flac", ".ogg", ".oga", ".opus", ".aac", ".webm",
+})
+
+
+def _ref_upload_suffix(filename: Optional[str]) -> str:
+    """On-disk suffix for a one-shot /generate reference upload."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    return ext if ext in _REF_UPLOAD_EXTS else ".wav"
 
 
 class _TempReferenceLease:
@@ -110,19 +296,309 @@ async def _run_with_reference_lease(lease, factory):
             release()
 
 
-def _profile_instruct(row):
-    """Validator-safe instruct for a stored profile row.
+_DESIGN_DESCRIPTION_MAX = 2000  # mirrors maxLength of the description box in the UI
+_DESIGN_DETAIL_MAX = 64
+_DESIGN_RAW_MAX = 4 * _DESIGN_DESCRIPTION_MAX  # JSON overhead allowance for the whole field
 
-    Sanitizes the persisted instruct (dropping the ``"[object Object]"``
-    sentinel / freeform prose that older builds saved) and, for a design row,
-    rebuilds the tags from ``vd_states`` when the stored value is unusable — so
-    a poisoned/legacy profile never 400-s generation (#550 #571 #594 #596).
+
+def _design_picks_ok(picks: object) -> bool:
+    """True when ``picks`` maps known detail categories to short strings."""
+    from core.describe_voice import CATEGORY_ORDER
+
+    if not isinstance(picks, dict):
+        return False
+    return all(
+        key in CATEGORY_ORDER and isinstance(val, str) and len(val) <= _DESIGN_DETAIL_MAX
+        for key, val in picks.items()
+    )
+
+
+def _design_recipe_json(raw: Optional[str]) -> Optional[str]:
+    """Turn the untrusted ``design_recipe`` form value into the text kept in history.
+
+    Only the description and the picks are taken from the client, after strict
+    checks. The ``mapped`` section is always recomputed here with the mapper
+    behind ``POST /design/describe``, and the result is serialised afresh, so
+    nothing but validated values is stored. Any problem yields None; this
+    function does not raise, because a bad recipe must never fail a take.
     """
+    if not raw or len(raw) > _DESIGN_RAW_MAX:
+        return None
     try:
-        vd = row["vd_states"]
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return None
+        description, picks = doc.get("description"), doc.get("picks")
+        if not isinstance(description, str) or len(description) > _DESIGN_DESCRIPTION_MAX:
+            return None
+        if not _design_picks_ok(picks):
+            return None
+        from core.describe_voice import parse_description
+
+        record = {
+            "description": description,
+            "picks": dict(picks),
+            "mapped": parse_description(description)["attrs"],
+        }
+        return json.dumps(record, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 - metadata only; never block the take
+        return None
+
+
+def _profile_instruct(row, engine_id=None):
+    """Engine-appropriate stored instruction (legacy tags or native recipe).
+
+    Legacy records retain the OmniVoice sanitizer. Only profiles that
+    explicitly saved a validated recipe may supply free-form descriptions.
+    """
+    from services.voice_design_profiles import profile_instruct
+    return profile_instruct(row, engine_id)
+
+
+def _design_instruct_key(value):
+    """Order-, case- and spacing-insensitive identity of an instruct.
+
+    Clients rebuild a design voice's tags in their own order (the sanitizer
+    sorts by category), so string equality would call an unchanged voice
+    edited.
+    """
+    return frozenset(
+        item.strip().casefold()
+        for item in re.split(r"[,\uff0c]", str(value or ""))  # ASCII or full-width comma
+        if item.strip()
+    )
+
+
+def _design_request_diverges(row, *, instruct=None, seed=None, engine_id=None):
+    """True when a request edits a design profile instead of re-rendering it.
+
+    A design profile's rendered sample *is* the voice it was saved with. A
+    request that sends a different instruct or seed asks for a different
+    voice; cloning the old sample would drown the new attributes, which is
+    how "Male" kept coming back female once a design was saved. An omitted
+    instruct or seed means "the profile's", so it never diverges; an explicit
+    seed on a profile saved without one asks for a specific voice the saved
+    sample was never rendered with, so it does.
+    """
+    if instruct and str(instruct).strip():
+        requested = _design_instruct_key(instruct)
+        stored = {
+            _design_instruct_key(row["instruct"]),
+            _design_instruct_key(_profile_instruct(row)),
+            _design_instruct_key(_profile_instruct(row, engine_id)),
+        }
+        if requested not in stored:
+            return True
+    if seed is None:
+        return False
+    return row["seed"] is None or int(seed) != int(row["seed"])
+
+
+def _conditioning_refusal(backend_cls, *, profile_id=None, has_ref_audio=False,
+                          instruct=None, seed=None, design_recipe=None):
+    """Why this request can't run on ``backend_cls``, else None.
+
+    Two conditioning mismatches would otherwise fail deep inside the engine
+    or, worse, render the wrong voice without a word:
+
+    * designing on an engine that declares it can't
+      (``supports_voice_design = False``): a request with no reference clip
+      that describes a voice (an instruct or a Voice Design recipe) or names
+      a design profile without a saved sample;
+    * a reference clip on an engine that declares it can't clone
+      (``supports_cloning = False``): an uploaded clip, or a profile whose
+      conditioning resolves to its saved sample. Such engines ignore
+      ``ref_audio``, so re-rendering a saved voice there would silently use
+      a preset voice instead.
+
+    Plain preset-voice TTS (no reference, no description) stays allowed, and
+    a model-dependent ``supports_cloning`` property is judged by the loaded
+    model later, not here. Refusing before any model load turns both into an
+    actionable 422.
+    """
+    from services.tts_backend import voice_design_support
+
+    designing = bool(
+        (instruct and str(instruct).strip())
+        or (design_recipe and str(design_recipe).strip())
+    )
+    # /generate ignores an upload when a profile is named.
+    reference = has_ref_audio and not profile_id
+    if profile_id:
+        with db_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM voice_profiles WHERE id=?", (profile_id,)
+            ).fetchone()
+        if row is not None:
+            cond = _resolve_profile_conditioning(
+                row, instruct=instruct, seed=seed,
+                engine_id=getattr(backend_cls, "id", None),
+            )
+            reference = bool(cond["ref_audio_path"])
+            designing = designing or cond["kind"] == "design"
+    name = getattr(backend_cls, "display_name", None) or getattr(backend_cls, "id", "This engine")
+    if reference:
+        if getattr(backend_cls, "supports_cloning", True) is False:
+            return (
+                f"{name} can't use reference audio: it only speaks with its own "
+                "preset voices, so it can't render this voice from its sample. "
+                "Choose an engine that supports voice cloning (for example "
+                "OmniVoice)."
+            )
+        # Model-dependent engines (MLX-Audio) expose ``supports_cloning`` as
+        # a property: judge the model the request would load, before any
+        # synthesis, so a saved profile is never silently dropped for a
+        # preset voice (#4344). The constructor only resolves preferences.
+        if (
+            getattr(backend_cls, "cloning_model_keys", ())
+            and not isinstance(getattr(backend_cls, "supports_cloning", True), bool)
+        ):
+            try:
+                probe = backend_cls()
+                capable = bool(probe.supports_cloning)
+            except Exception:  # noqa: BLE001 - an unreadable probe never blocks synthesis
+                return None
+            if not capable:
+                from services.tts_backend import cloning_unavailable_detail
+
+                return cloning_unavailable_detail(
+                    getattr(backend_cls, "id", name), probe, "rendering this saved voice"
+                )
+        return None
+    if not designing or voice_design_support(backend_cls) is not False:
+        return None
+    return (
+        f"{name} can't design a voice from a description: it needs a reference "
+        "clip for the timbre. Choose an engine that supports Voice Design "
+        "(for example OmniVoice), or clone a voice from a reference clip instead."
+    )
+
+
+def _resolve_profile_conditioning(row, *, ref_text=None, instruct=None,
+                                  seed=None, language=None, engine_id=None):
+    """Resolve a ``voice_profiles`` row into generation conditioning.
+
+    Extracted verbatim from /generate's inline profile-resolution block so
+    other synthesis routes (POST /convert) share the exact same semantics —
+    lock wins, ``kind`` is authoritative (0005), legacy pre-0004 rows fall
+    back to the is_locked/instruct inference, and #533's language fill.
+
+    Request-supplied values (``ref_text``/``instruct``/``seed``/``language``)
+    always win over the stored row; only gaps are filled. Returns a dict with
+    ``ref_audio_path`` / ``ref_text`` / ``instruct`` / ``seed`` / ``language``
+    / ``kind`` plus ``persist_ref_text`` — True when the caller should cache
+    an auto-transcribed reference transcript back onto the row (#1032).
+    """
+    out = {
+        "ref_audio_path": None, "ref_text": ref_text, "instruct": instruct,
+        "seed": seed, "language": language, "kind": None,
+        "persist_ref_text": False,
+        # True only when `language` was taken from the profile row, not the request.
+        "language_from_profile": False,
+        # True when the request edits a design profile rather than
+        # re-rendering it: its saved sample no longer describes the voice.
+        "diverged": False,
+    }
+    # `kind` is authoritative (0005): 'design' profiles condition on their
+    # deterministic rendered sample + instruct; 'clone' on the user's
+    # reference. Lock always wins (it pins a specific take). Rows from
+    # pre-0004 DBs mid-upgrade may lack the column → fall back to the legacy
+    # is_locked/instruct inference.
+    try:
+        profile_kind = row["kind"] or "clone"
     except (KeyError, IndexError):
-        vd = None
-    return heal_design_instruct(row["instruct"], vd)
+        profile_kind = "design" if (
+            row["instruct"] and not row["is_locked"] and not row["ref_audio_path"]
+        ) else "clone"
+    out["kind"] = profile_kind
+    # A locked design voice is pinned to its take, and the lock keeps the
+    # design's own seed (#3265): only a new instruct moves it off the take.
+    # Judging the seed too would treat a request repeating the take's seed
+    # as an edit and silently skip the locked take.
+    locked_take = bool(row["is_locked"] and row["locked_audio_path"])
+    if profile_kind == "design" and _design_request_diverges(
+        row, instruct=instruct, seed=None if locked_take else seed,
+        engine_id=engine_id,
+    ):
+        # Design from the request's attributes and seed; only the gaps it
+        # left (an omitted instruct or seed) come from the profile.
+        out["diverged"] = True
+        if not out["instruct"]:
+            out["instruct"] = _profile_instruct(row, engine_id)
+        if out["seed"] is None and row["seed"] is not None:
+            out["seed"] = row["seed"]
+    elif row["is_locked"] and row["locked_audio_path"]:
+        out["ref_audio_path"] = contained_join(VOICES_DIR, row["locked_audio_path"])
+        if not out["ref_text"]:
+            out["ref_text"] = row["ref_text"]
+        if not out["instruct"]:
+            out["instruct"] = _profile_instruct(row, engine_id)
+        if out["seed"] is None and row["seed"] is not None:
+            out["seed"] = row["seed"]
+    elif profile_kind == "design":
+        # Rendered sample (if present) carries the voice identity; instruct
+        # alone is the fallback for legacy archetype rows.
+        out["ref_audio_path"] = contained_join(VOICES_DIR, row["ref_audio_path"])
+        if out["ref_audio_path"] and not out["ref_text"] and row["ref_text"]:
+            out["ref_text"] = row["ref_text"]
+        if not out["instruct"]:
+            out["instruct"] = _profile_instruct(row, engine_id)
+        if out["seed"] is None and row["seed"] is not None:
+            out["seed"] = row["seed"]
+    elif row["instruct"] and not row["is_locked"] and not row["ref_audio_path"]:
+        # Legacy design-shaped row (pre-0004 archetype materialization failure
+        # path): instruct-only conditioning.
+        if not out["instruct"]:
+            out["instruct"] = _profile_instruct(row, engine_id)
+        if out["seed"] is None and row["seed"] is not None:
+            out["seed"] = row["seed"]
+    else:
+        out["ref_audio_path"] = contained_join(VOICES_DIR, row["ref_audio_path"])
+        if not out["ref_text"] and row["ref_text"]:
+            out["ref_text"] = row["ref_text"]
+        elif out["ref_audio_path"] and not out["ref_text"]:
+            # Empty stored transcript → the caller's auto-transcribe will run;
+            # cache its result onto the profile so it runs ONCE, not on every
+            # generate (#1032 perf regression).
+            out["persist_ref_text"] = True
+            out["ref_audio_file"] = row["ref_audio_path"]
+        if not out["instruct"] and row["instruct"]:
+            out["instruct"] = row["instruct"]
+        if out["seed"] is None and row["seed"] is not None:
+            out["seed"] = row["seed"]
+    explicit_auto = isinstance(language, str) and language.strip().lower() == "auto"
+    if explicit_auto:
+        out["language"] = None
+    # #533: a profile's stored language must drive generation when the request
+    # didn't pin one. An EXPLICIT non-Auto request language still wins; we
+    # only fill an omitted value. Explicit Auto chooses language-agnostic
+    # synthesis from the target script, even when the reference voice has a
+    # saved language. `row` is a sqlite3.Row, so guard the column lookup
+    # for pre-language DBs mid-upgrade.
+    if out["language"] is None and not explicit_auto:
+        try:
+            prof_lang = row["language"]
+        except (KeyError, IndexError):
+            prof_lang = None
+        if prof_lang and prof_lang != "Auto":
+            out["language"] = prof_lang
+            out["language_from_profile"] = True
+    stored_ref_text = row["ref_text"]
+    if out["ref_text"] and out["ref_text"] == stored_ref_text and is_legacy_cut_transcript(row):
+        # #3062: a voice saved or locked from a take before the fix carries a
+        # cut prefix of the take's text; transcribe the clip instead. The
+        # request may echo the stored value, so both are checked.
+        out["ref_text"] = None
+        if out["ref_audio_path"] and not locked_take and profile_kind != "design":
+            # Replace the cut prefix with the transcript once (#1032). Locked
+            # transcripts are never persisted (unlock must not keep them).
+            out["persist_ref_text"] = True
+            out["replace_ref_text"] = stored_ref_text
+            out["ref_audio_file"] = row["ref_audio_path"]
+    elif out["ref_text"]:
+        # A stored transcript may hold script markup the take never spoke (#3062).
+        out["ref_text"] = strip_script_markup(out["ref_text"]) or None
+    return out
 
 
 def _note_generate_progress() -> None:
@@ -143,23 +619,97 @@ def _note_generate_progress() -> None:
         pass
 
 
-def _render_with_pauses(gen_span, segments, sample_rate):
+def _trim_output_edges(audio_out, sample_rate):
+    """Strip the engine's own lead-in/tail silence from a finished take.
+
+    Engines pad every render with near-silence at both ends, so a plain
+    Generate used to start and end with an audible blank. Same helper and
+    floor as the dub path (50 ms of context kept; internal pauses and dead
+    renders untouched). Non-tensor output passes through unchanged.
+    """
+    import torch
+    from services.audio_dsp import trim_speech_padding
+
+    if not torch.is_tensor(audio_out):
+        return audio_out
+    return trim_speech_padding(audio_out, sample_rate)
+
+
+def _wants_edge_trim(effect_preset, duration=None):
+    """Edge trim applies unless the user asked for raw model output or an
+    explicit target duration (trimming would shorten what they asked for)."""
+    return (effect_preset or "broadcast") != "raw" and not duration
+
+
+def _render_with_pauses(gen_span, segments, sample_rate, *, trim_spans=False,
+                        max_chunk_chars=0, crossfade_ms=0, dropped_sink=None,
+                        pause_fill=None, trim_chunks=False):
     """Synthesize ``[(text, pause_ms), ...]`` spans and stitch silence between
     them (issue #276).
+
+    ``trim_spans`` strips each span's engine padding first, so a requested
+    pause is the pause the user hears, not pause + the engine's own silence.
 
     ``gen_span(text) -> torch.Tensor`` synthesizes one text span (raw model
     output). A silence buffer of ``pause_ms`` is inserted after a span when
     requested, matching the audio tensor's channel dims / dtype / device.
     Returns the concatenated waveform. Kept model-free (``gen_span`` is injected)
     so the stitching is unit-testable without loading the TTS model.
+
+    A span longer than ``max_chunk_chars`` is split with the same sentence
+    splitter as marker-free text and its chunks crossfaded, exactly like the
+    no-pause path: a pause marker does not make the text around it short, and
+    a 1,000+ char span sent in one shot degrades the same way unchunked text
+    does. Each chunk of a split span is rendered with
+    ``gen_span(chunk, chunk_index=k)`` where ``k`` counts engine calls across
+    the whole input, so callers can derive a per-chunk seed. A span that fits
+    keeps the plain ``gen_span(text)`` call. ``max_chunk_chars <= 0`` disables
+    splitting.
+
+    ``pause_fill`` is ``"silence"`` or ``"room_tone"`` (#3611); None uses the
+    Settings choice (``services.audio_dsp.pause_fill_mode``).
+
+    A segment may carry a third item, a speed multiplier from SSML-lite
+    (``[slow]``/``[fast]``/``[emphasis]``); when it is not None, ``gen_span``
+    also receives ``speed_factor=``. ``trim_chunks`` strips engine padding
+    from every chunk of a split span before the crossfade (Trim engine silence).
     """
     import torch
 
+    from services.chunked_tts import concatenate_audio_chunks, split_text_into_chunks
+
     items = []  # ('a', tensor) for audio, ('s', n_samples) for silence
-    for span_text, pause_ms in segments:
+    calls = 0  # engine calls so far — the chunk index handed to gen_span
+    for segment in segments:
+        span_text, pause_ms = segment[0], segment[1]
+        factor = segment[2] if len(segment) > 2 else None
+        # Old callers' gen_span takes no speed_factor: pass it only when set.
+        extra = {} if factor is None else {"speed_factor": factor}
         if span_text and span_text.strip():
-            items.append(("a", gen_span(span_text)))
-            _note_generate_progress()
+            chunks = split_text_into_chunks(span_text, max_chunk_chars) if max_chunk_chars > 0 else [span_text]
+            if len(chunks) > 1:
+                parts = []
+                for chunk_text in chunks:
+                    part = gen_span(chunk_text, chunk_index=calls, **extra)
+                    if trim_chunks and part is not None:
+                        part = _trim_output_edges(part, sample_rate)
+                    parts.append(part)
+                    calls += 1
+                    _note_generate_progress()
+                audio = concatenate_audio_chunks(
+                    parts, sample_rate, crossfade_ms, texts=chunks, sink=dropped_sink)
+                if all(part is None or part.shape[-1] == 0 for part in parts):
+                    # Every chunk came back empty (already reported above): leave
+                    # the span out so its 1-D fallback cannot break the final join.
+                    audio = None
+            else:
+                audio = gen_span(span_text, **extra)
+                calls += 1
+                _note_generate_progress()
+            if audio is not None:
+                if trim_spans:
+                    audio = _trim_output_edges(audio, sample_rate)
+                items.append(("a", audio))
         if pause_ms > 0:
             n = int(round(sample_rate * pause_ms / 1000.0))
             if n > 0:
@@ -172,15 +722,32 @@ def _render_with_pauses(gen_span, segments, sample_rate):
         total = sum(n for kind, n in items if kind == "s") or 1
         return torch.zeros(total, dtype=torch.float32)
 
-    parts = []
-    for kind, val in items:
-        if kind == "a":
-            parts.append(val)
-        else:
-            shape = list(ref.shape)
-            shape[-1] = val
-            parts.append(torch.zeros(*shape, dtype=ref.dtype, device=ref.device))
-    return torch.cat(parts, dim=-1)
+    from services.audio_dsp import fill_gaps
+
+    # Digital silence or room tone, per Settings (#3611).
+    return torch.cat(fill_gaps(items, sample_rate, pause_fill), dim=-1)
+
+
+def _plan_generate(text, joins, effect_preset):
+    """Plan a Generate render: ``(segments, use_span_renderer, trim_spans)``.
+
+    ``joins`` is a :class:`services.generate_markup.JoinOptions` or None.
+    Trim engine silence trims every span even for the raw preset; otherwise
+    spans are trimmed whenever the whole take would be.
+    """
+    from services.generate_markup import needs_span_render, plan_spans
+
+    segments = plan_spans(text, joins)
+    use_spans = needs_span_render(segments, joins, text)
+    trim_spans = bool(joins and joins.trim_engine_silence) or _wants_edge_trim(effect_preset)
+    return segments, use_spans, trim_spans
+
+
+def _span_speed(speed, factor):
+    """The request speed scaled by a span's SSML-lite factor (None = unchanged)."""
+    if factor is None or speed is None:
+        return speed if factor is None else factor
+    return speed * factor
 
 
 def _sanitize_audio(audio_out):
@@ -203,9 +770,14 @@ def _sanitize_audio(audio_out):
     return audio_out
 
 
-def _apply_effect_chain(audio_out, sample_rate, effect_preset, *, skip_mastering=False):
-    """Shared post-DSP for /generate: preset validation → mastering →
-    effect chain → loudness normalization.
+@_render_timed('effects')
+def _apply_effect_chain(audio_out, sample_rate, effect_preset, *, skip_mastering=False,
+                        trim_edges=False):
+    """Shared post-DSP for /generate: preset validation → edge trim →
+    mastering → effect chain → loudness normalization.
+
+    ``trim_edges`` is for a finished whole take only: streamed preview chunks
+    leave it off so they keep the same timing as the assembled take.
 
     ``skip_mastering`` honors a backend's ``applies_own_mastering`` flag
     (issue #312): studio engines (e.g. VoxCPM2's native 48 kHz output)
@@ -236,6 +808,9 @@ def _apply_effect_chain(audio_out, sample_rate, effect_preset, *, skip_mastering
     if preset == "raw":
         # Raw: skip all DSP — return raw model output
         return audio_out
+
+    if trim_edges:
+        audio_out = _trim_output_edges(audio_out, sample_rate)
 
     if not skip_mastering:
         audio_out = apply_mastering(audio_out, sample_rate=sample_rate)
@@ -361,6 +936,7 @@ _OOM_MSG_SIGNATURES = (
     "cublas_status_alloc_failed",  # cuBLAS workspace allocation
     "cuda_error_out_of_memory",    # raw CUDA driver error name
     "paging file is too small",    # Windows [WinError 1455] mapping DLLs
+    "out_of_device_memory",        # Intel XPU: UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY
 )
 
 
@@ -484,16 +1060,32 @@ def _is_media_process_launch_failure(exc: BaseException) -> bool:
     }
 
 
+def _legacy_nvidia_note() -> str:
+    """The pre-Volta NVIDIA advice when device 0 is such a card, else ``""``."""
+    try:
+        import torch
+
+        from core.device_caps import arch_unsupported, is_legacy_nvidia_arch, legacy_nvidia_advice
+
+        mismatch = arch_unsupported(torch)
+        if mismatch is not None and is_legacy_nvidia_arch(mismatch[0]):
+            return legacy_nvidia_advice(torch.cuda.get_device_name(0), mismatch[0])
+    except Exception:  # noqa: BLE001 - classification only; fall back to the generic text
+        pass
+    return ""
+
+
 def _oom_friendly_reraise(e):
     """Best-effort cache flush + the user-facing OOM hint shared by both
     inference paths."""
+    if isinstance(e, GpuPoolBusyError):
+        raise e
+
     import gc
-    import torch
+    from services.model_manager import release_device_cache
+
     gc.collect()
-    if torch.backends.mps.is_available():
-        torch.mps.empty_cache()
-    elif torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    release_device_cache()
     # #278: don't mislabel a torch.compile/Triton/Inductor crash as an
     # out-of-memory condition. (model_manager's generate wrapper already
     # retries these eagerly; this only triggers if that retry also died.)
@@ -610,6 +1202,12 @@ def _oom_friendly_reraise(e):
     # raw error too in case CUDA was forced (OMNIVOICE_FORCE_CUDA) or a sub-path
     # still ran on the GPU — point at the real fix, not the Flush button.
     if "no kernel image is available" in _low:
+        _legacy = _legacy_nvidia_note()
+        if _legacy:
+            raise RuntimeError(
+                f"{_legacy} Switch the compute device to CPU in Settings. "
+                f"The Flush button won't help. Underlying error: {e}"
+            ) from e
         raise RuntimeError(
             f"Your GPU isn't supported by the installed PyTorch build (CUDA can't "
             f"launch kernels for its compute capability). Switch the compute device "
@@ -646,7 +1244,7 @@ def _oom_friendly_reraise(e):
     # the OOM catch-all, telling a user with 63 GB of RAM to press Flush. Point
     # at the real fix — set the variable — and never mention memory or Flush.
     # The underlying error already names the exact variable + what to point it
-    # at (and Model Catalogue → Engines shows a copy-paste setup line), so keep it
+    # at (and Model Catalogue shows a copy-paste setup line), so keep it
     # front-and-center. Checked before the OOM branch so a config error can
     # never be mislabeled as memory.
     if _is_config_failure(e):
@@ -655,7 +1253,7 @@ def _oom_friendly_reraise(e):
             f"environment variable that isn't configured, so nothing was "
             f"generated. Set it as the underlying error describes (it names the "
             f"exact variable and what to point it at), then restart VoiceStudio — "
-            f"or pick a ready engine in Model Catalogue → Engines. This is a setup "
+            f"or pick a ready engine in Model Catalogue. This is a setup "
             f"problem, not a memory one. Underlying error: {e}"
         ) from e
     # #880 (the class bug): the OOM hint used to be the catch-all fallback,
@@ -702,7 +1300,28 @@ def _oom_friendly_reraise(e):
             + _HINTS["WINDOWS_PAGING_FILE_TOO_SMALL"]
             + f" Underlying error: {e}"
         ) from e
+    from core.failure import _HINTS, classify
+    if classify(str(e)) == "POCKETTTS_GATED_WEIGHTS":
+        raise RuntimeError(
+            "PocketTTS voice cloning uses gated weights this install can't "
+            "download yet; its built-in voices still work. "
+            + _HINTS["POCKETTTS_GATED_WEIGHTS"]
+            + f" Underlying error: {_safe_exc_text(e)}"
+        ) from e
+    if classify(str(e)) == "HF_AUTH_FAILED":
+        # A gated or private model file (e.g. Sesame CSM's default-voice
+        # prompts) is an access problem, not an unknown fault.
+        raise RuntimeError(
+            "This model needs files from a gated Hugging Face repository that "
+            "this install can't access yet. " + _HINTS["HF_AUTH_FAILED"]
+            + f" Underlying error: {_safe_exc_text(e)}"
+        ) from e
     if _is_oom_failure(e):
+        # The flush at the top ran while this traceback still pinned the
+        # failed generation's activations; release them so the NEXT request
+        # has room instead of failing the same way until a restart.
+        from services.model_manager import release_after_oom
+        release_after_oom(e)
         raise RuntimeError(
             f"TTS engine stopped mid-generation. This usually means it ran out of memory. "
             f"Try the Flush button to reload the model, then regenerate. Underlying error: {e}"
@@ -714,16 +1333,36 @@ def _oom_friendly_reraise(e):
     ) from e
 
 
-def _generate_timeout_s(text: str, *, execution_device=None) -> float:
+def _generate_timeout_s(
+    text: str,
+    *,
+    engine: object = None,
+    execution_device=None,
+    min_vram_gb=0.0,
+    hardware_family=None,
+    vram_gb=None,
+) -> float:
     """Wall-clock budget for one generate, scaled to the request.
 
     Thin alias for the canonical helper, which moved to
     ``services.model_manager.generate_timeout_s`` (#1190) so /v1/audio/speech,
     batch, dub and archetype previews share it instead of each re-deriving (or,
     as they did, silently keeping the flat 300s).
+
+    ``min_vram_gb`` is the engine's declared VRAM floor. A GPU below it pages to
+    system RAM and renders slower than this machine's CPU, so it must not be
+    budgeted as fast hardware (#1804) — the same figure the dispatch already
+    hands the guard so a timeout message can name the card (#1226/#1222).
     """
     from services.model_manager import generate_timeout_s
-    return generate_timeout_s(text, execution_device=execution_device)
+    return generate_timeout_s(
+        text,
+        engine=engine,
+        execution_device=execution_device,
+        min_vram_gb=min_vram_gb,
+        hardware_family=hardware_family,
+        vram_gb=vram_gb,
+    )
 
 
 def _run_inference(
@@ -732,6 +1371,7 @@ def _run_inference(
     postprocess_output, layer_penalty_factor, position_temperature,
     class_temperature, used_seed, effect_preset="broadcast",
     max_chunk_chars=None, crossfade_ms=None, *, dropped_sink=None,
+    joins=None,
 ):
     import torch
     try:
@@ -746,50 +1386,56 @@ def _run_inference(
 
         sr = model.sampling_rate if hasattr(model, 'sampling_rate') else 24000
 
-        from services.tts_backend import generate_with_cached_ref
+        from services.tts_backend import generate_with_cached_ref, seed_engine_call
 
-        def _gen(gen_text, gen_duration):
+        def _gen(gen_text, gen_duration, gen_speed=speed):
             """One generate call for this request's voice, reference encoded once."""
-            return generate_with_cached_ref(
+            return trace_call("synthesis", generate_with_cached_ref,
                 model, ref_audio=ref_audio_path, ref_text=ref_text,
                 text=gen_text, language=language, instruct=instruct,
                 duration=gen_duration, num_step=num_step,
-                guidance_scale=guidance_scale, speed=speed, denoise=denoise,
+                guidance_scale=guidance_scale, speed=gen_speed, denoise=denoise,
                 postprocess_output=postprocess_output, **kwargs
             )
 
-        # Inline [pause Nms] markers (issue #276): split the text and stitch
-        # silence between independently-synthesized spans. Fully opt-in — text
-        # without a marker takes the unchanged single-shot path below.
-        from omnivoice.utils.text import parse_pause_markers
-        segments = parse_pause_markers(text)
-        has_pause = len(segments) > 1 or (segments and segments[0][1] > 0)
+        # Inline [pause Nms] markers (issue #276), SSML-lite tags and the
+        # opt-in paragraph gaps: split the text and stitch silence
+        # between independently-synthesized spans. Plain text with default
+        # joins takes the unchanged single-shot path below.
+        segments, has_pause, trim_spans = _plan_generate(text, joins, effect_preset)
+
+        from services.chunked_tts import (
+            DEFAULT_CROSSFADE_MS, DEFAULT_MAX_CHUNK_CHARS,
+            concatenate_audio_chunks, split_text_into_chunks,
+        )
+        _max_chars = DEFAULT_MAX_CHUNK_CHARS if max_chunk_chars is None else max_chunk_chars
+        _xfade_ms = DEFAULT_CROSSFADE_MS if crossfade_ms is None else crossfade_ms
 
         if has_pause:
-            def _gen_span(span_text):
-                # Per-span duration is left to the model; an explicit overall
-                # `duration` can't be meaningfully split across spans.
-                return _gen(span_text, None)[0]
-            audio_out = _render_with_pauses(_gen_span, segments, sr)
+            def _gen_span(span_text, chunk_index=None, speed_factor=None):
+                # An explicit overall `duration` can't be split across spans, so
+                # it only applies to a take that is one unsplit span. Every
+                # span and chunk restarts from the take's seed (#3730).
+                seed_engine_call(used_seed)
+                span_duration = duration if (len(segments) == 1 and chunk_index is None
+                                             and speed_factor is None) else None
+                return _gen(span_text, span_duration, _span_speed(speed, speed_factor))[0]
+            audio_out = _render_with_pauses(
+                _gen_span, segments, sr, trim_spans=trim_spans,
+                max_chunk_chars=_max_chars, crossfade_ms=_xfade_ms, dropped_sink=dropped_sink,
+                trim_chunks=bool(joins and joins.trim_engine_silence))
         else:
             # Wave 1.2: long text is split at sentence boundaries and the
             # per-chunk audio crossfaded — removes the length ceiling. Short
             # text takes the single-shot path below unchanged. [pause] inputs
-            # keep the dedicated stitcher above (spans are already short).
-            from services.chunked_tts import (
-                DEFAULT_CROSSFADE_MS, DEFAULT_MAX_CHUNK_CHARS,
-                concatenate_audio_chunks, split_text_into_chunks,
-            )
-            _max_chars = DEFAULT_MAX_CHUNK_CHARS if max_chunk_chars is None else max_chunk_chars
-            _xfade_ms = DEFAULT_CROSSFADE_MS if crossfade_ms is None else crossfade_ms
+            # use the stitcher above, which chunks each long span the same way.
             text_chunks = split_text_into_chunks(text, _max_chars)
             if len(text_chunks) > 1:
                 parts = []
-                for i, chunk_text in enumerate(text_chunks):
-                    # Vary the seed per chunk (deterministically) to avoid
-                    # correlated RNG artifacts across chunk boundaries.
-                    if used_seed is not None:
-                        torch.manual_seed(used_seed + i)
+                for chunk_text in text_chunks:
+                    # One take, one voice: each chunk restarts from the take's
+                    # seed instead of an advancing one (#3730).
+                    seed_engine_call(used_seed)
                     parts.append(_gen(chunk_text, None)[0])
                     _note_generate_progress()
                 audio_out = concatenate_audio_chunks(parts, sr, _xfade_ms,
@@ -800,7 +1446,12 @@ def _run_inference(
 
         # Apply DSP effect preset. The VoiceStudio model never masters its own
         # output, so mastering always runs here (unchanged behavior).
-        return _apply_effect_chain(audio_out, sr, effect_preset)
+        # Pause renders were trimmed per span above; trimming the whole take
+        # would also eat a deliberate leading/trailing [pause].
+        return _apply_effect_chain(
+            audio_out, sr, effect_preset,
+            trim_edges=not has_pause and _wants_edge_trim(effect_preset, duration),
+        )
 
     except ValueError as e:
         # Don't wrap validation errors in OOM message
@@ -809,13 +1460,21 @@ def _run_inference(
         _oom_friendly_reraise(e)
 
 
+def _backend_supports_seed(backend) -> bool:
+    """Whether this adapter accepts per-request seed controls."""
+    from services.tts_backend import backend_accepts_seed
+
+    return backend_accepts_seed(backend)
+
+
 def _run_backend_inference(
     backend, text, language, ref_audio_path, ref_text, instruct, duration,
     num_step, guidance_scale, speed, denoise, postprocess_output,
     used_seed, effect_preset="broadcast",
     max_chunk_chars=None, crossfade_ms=None, *, t_shift=None,
     layer_penalty_factor=None, position_temperature=None,
-    class_temperature=None, dropped_sink=None,
+    class_temperature=None, dropped_sink=None, preset_voice=None,
+    emotion_kwargs=None, joins=None,
 ):
     """Engine-aware twin of :func:`_run_inference` (issue #312).
 
@@ -826,6 +1485,7 @@ def _run_backend_inference(
     narrower protocol unchanged.
     """
     import torch
+    from services.tts_backend import seed_engine_call
     try:
         if used_seed is not None:
             torch.manual_seed(used_seed)
@@ -838,6 +1498,10 @@ def _run_backend_inference(
             instruct=instruct, num_step=num_step, guidance_scale=guidance_scale,
             speed=speed, denoise=denoise, postprocess_output=postprocess_output,
         )
+        if preset_voice:
+            gen_kwargs["voice"] = preset_voice
+        if emotion_kwargs and getattr(backend, "supports_emotion", False):
+            gen_kwargs.update(emotion_kwargs)
         native_proxy = bool(
             getattr(backend, "supports_native_omnivoice_controls", False)
         )
@@ -852,44 +1516,42 @@ def _run_backend_inference(
             })
         sr = backend.sample_rate
 
-        # Inline [pause Nms] markers (issue #276) work for every engine — the
-        # silence stitching is model-free.
-        from omnivoice.utils.text import parse_pause_markers
-        segments = parse_pause_markers(text)
-        has_pause = len(segments) > 1 or (segments and segments[0][1] > 0)
+        # Inline [pause Nms] markers (issue #276), SSML-lite tags and the
+        # opt-in gaps work for every engine — the silence stitching is model-free.
+        segments, has_pause, trim_spans = _plan_generate(text, joins, effect_preset)
+
+        from services.chunked_tts import (
+            DEFAULT_CROSSFADE_MS, DEFAULT_MAX_CHUNK_CHARS,
+            concatenate_audio_chunks, split_text_into_chunks,
+        )
+        _max_chars = DEFAULT_MAX_CHUNK_CHARS if max_chunk_chars is None else max_chunk_chars
+        _xfade_ms = DEFAULT_CROSSFADE_MS if crossfade_ms is None else crossfade_ms
 
         if has_pause:
-            first_span = True
-
-            def _gen_span(span_text):
-                nonlocal first_span
-                # Per-span duration is left to the engine; an explicit overall
-                # `duration` can't be meaningfully split across spans.
-                span_kwargs = dict(gen_kwargs)
-                if native_proxy and first_span and used_seed is not None:
-                    span_kwargs["seed"] = used_seed
-                first_span = False
-                return backend.generate(span_text, duration=None, **span_kwargs)
-            audio_out = _render_with_pauses(_gen_span, segments, sr)
+            def _gen_span(span_text, chunk_index=None, speed_factor=None):
+                # An explicit overall `duration` can't be split across spans, so
+                # it only applies to a take that is one unsplit span. Every
+                # span and chunk gets the take's seed, forwarded to engines
+                # that accept one on every call, not only the first (#3730).
+                span_kwargs = {**gen_kwargs, **seed_engine_call(used_seed, backend)}
+                span_kwargs["speed"] = _span_speed(speed, speed_factor)
+                span_duration = duration if (len(segments) == 1 and chunk_index is None
+                                             and speed_factor is None) else None
+                return trace_call("synthesis", backend.generate, span_text,
+                                  duration=span_duration, **span_kwargs)
+            audio_out = _render_with_pauses(
+                _gen_span, segments, sr, trim_spans=trim_spans,
+                max_chunk_chars=_max_chars, crossfade_ms=_xfade_ms, dropped_sink=dropped_sink,
+                trim_chunks=bool(joins and joins.trim_engine_silence))
         else:
             # Wave 1.2: sentence-boundary chunking for long text (see
             # _run_inference for the rationale; behavior is identical here).
-            from services.chunked_tts import (
-                DEFAULT_CROSSFADE_MS, DEFAULT_MAX_CHUNK_CHARS,
-                concatenate_audio_chunks, split_text_into_chunks,
-            )
-            _max_chars = DEFAULT_MAX_CHUNK_CHARS if max_chunk_chars is None else max_chunk_chars
-            _xfade_ms = DEFAULT_CROSSFADE_MS if crossfade_ms is None else crossfade_ms
             text_chunks = split_text_into_chunks(text, _max_chars)
             if len(text_chunks) > 1:
                 parts = []
-                for i, chunk_text in enumerate(text_chunks):
-                    if used_seed is not None:
-                        torch.manual_seed(used_seed + i)
-                    chunk_kwargs = dict(gen_kwargs)
-                    if native_proxy and used_seed is not None:
-                        chunk_kwargs["seed"] = used_seed + i
-                    parts.append(backend.generate(
+                for chunk_text in text_chunks:
+                    chunk_kwargs = {**gen_kwargs, **seed_engine_call(used_seed, backend)}
+                    parts.append(trace_call("synthesis", backend.generate,
                         chunk_text, duration=None, **chunk_kwargs
                     ))
                     _note_generate_progress()
@@ -897,13 +1559,13 @@ def _run_backend_inference(
                                                      texts=text_chunks,
                                                      sink=dropped_sink)
             else:
-                if native_proxy and used_seed is not None:
-                    gen_kwargs["seed"] = used_seed
-                audio_out = backend.generate(text, duration=duration, **gen_kwargs)
+                gen_kwargs.update(seed_engine_call(used_seed, backend))
+                audio_out = trace_call("synthesis", backend.generate, text, duration=duration, **gen_kwargs)
 
         return _apply_effect_chain(
             audio_out, sr, effect_preset,
             skip_mastering=getattr(backend, "applies_own_mastering", False),
+            trim_edges=not has_pause and _wants_edge_trim(effect_preset, duration),
         )
 
     except ValueError as e:
@@ -933,6 +1595,13 @@ _LANGUAGE_REJECTION_SIGNATURES = (
     "unsupported language code",
 )
 
+# Messages that already name the engine and list what it does support; wrapping
+# them with generic advice would only repeat the same thing twice.
+_SELF_DESCRIBING_LANGUAGE_REJECTIONS = (
+    "doesn't support language",
+    "does not support language",
+)
+
 #: `unsupported language: xx` / `unsupported language 'xx'` — but not
 #: `unsupported language model ...`.
 _LANGUAGE_REJECTION_RE = re.compile(
@@ -942,33 +1611,94 @@ _LANGUAGE_REJECTION_RE = re.compile(
 )
 
 
+def _classify_language_failure(message: str) -> str:
+    """Sort an engine failure message: "self_describing", "generic" or "other"."""
+    folded = message.casefold()
+    for needle in _SELF_DESCRIBING_LANGUAGE_REJECTIONS:
+        if needle in folded:
+            return "self_describing"
+    for needle in _LANGUAGE_REJECTION_SIGNATURES:
+        if needle in folded:
+            return "generic"
+    return "generic" if _LANGUAGE_REJECTION_RE.search(message) else "other"
+
+
+def _is_language_rejection(text: str) -> bool:
+    """True when an engine failure message is about the language it was handed."""
+    return _classify_language_failure(text) != "other"
+
+
+def _profile_language_rejection_detail(exc: BaseException, language) -> str:
+    """Message for a refusal of a language that came from the voice profile."""
+    parts = [
+        f"This voice profile is saved with the language '{language}', which "
+        "the active engine refuses.",
+        "Leaving the picker on Auto does not override that, because Auto "
+        "falls back to the language stored on the profile.",
+        "Either edit the profile and give it a language the engine supports, "
+        "select a supported language yourself for this render, or "
+        "switch engine in Model Catalogue (the VoiceStudio engine has the "
+        "widest language coverage).",
+        f"Engine's own message: {exc}",
+    ]
+    return " ".join(parts)
+
+
+def _language_rejection_payload(exc, language, *, from_profile):
+    """Stable, non-retryable error metadata for both response transports."""
+    from core.public_errors import stream_failure
+    failure = stream_failure("invalid_request")
+    failure["terminal"] = True
+    if from_profile:
+        failure.update(
+            code="profile_language_rejected", language=language,
+            detail=_profile_language_rejection_detail(_root_language_error(exc), language),
+        )
+    return failure
+
+
+def _language_rejection_http_error(exc, language, *, from_profile) -> HTTPException:
+    """Build (not raise) the 400 for a language refusal."""
+    root = _root_language_error(exc)
+    if not from_profile:
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=400, detail={
+        "code": "profile_language_rejected",
+        "language": language,
+        "message": _profile_language_rejection_detail(root, language),
+    })
+
+
 def _language_rejection_or(e: BaseException, backend, language):
-    """``e`` rewritten with engine context when it's a language rejection.
-
-    Returns ``e`` unchanged otherwise, so this is safe to wrap any failure in.
-    Matched on the message, not the type: the engines multiplex third-party
-    libraries that each raise their own class.
-    """
-    text = str(e)
-    low = text.lower()
-    if not any(sig in low for sig in _LANGUAGE_REJECTION_SIGNATURES) and not (
-        _LANGUAGE_REJECTION_RE.search(text)
-    ):
+    """Return `e`, or a ValueError carrying engine-aware advice (#1257)."""
+    if _classify_language_failure(str(e)) != "generic":
         return e
-    engine = getattr(backend, "display_name", None) or getattr(
-        type(backend), "id", type(backend).__name__
+    engine_name = next(
+        (n for n in (getattr(backend, "display_name", None),
+                     getattr(type(backend), "id", None)) if n),
+        type(backend).__name__,
     )
-    requested = f" '{language}'" if language else ""
-    return ValueError(
-        f"The {engine} engine can't speak{requested}. VoiceStudio offers every "
-        f"language its default engine supports, but each engine covers a "
-        f"different set — pick one this engine supports, or switch engine in "
-        f"Model Catalogue → Engines (the VoiceStudio engine has the widest coverage) "
-        f"and generate again. Engine's own message: {e}"
+    quoted = f" '{language}'" if language else ""
+    friendly = ValueError(
+        f"{engine_name} rejected the requested language{quoted}. Engines "
+        "each cover their own set of languages: choose one this engine "
+        "supports, or switch engine in Model Catalogue (the VoiceStudio "
+        "engine has the widest coverage), then regenerate. "
+        f"Engine's own message: {e}"
     )
+    friendly.engine_language_error = e
+    return friendly
 
 
-def _persist_profile_ref_text(profile_id: str, ref_text: str) -> None:
+def _root_language_error(exc: BaseException) -> BaseException:
+    """The engine's original error, unwrapping `_language_rejection_or`."""
+    return getattr(exc, "engine_language_error", exc)
+
+
+def _persist_profile_ref_text(
+    profile_id: str, ref_text: str, replace: Optional[str] = None,
+    ref_audio_file: Optional[str] = None,
+) -> None:
     """Cache an auto-transcribed reference transcript onto its profile row.
 
     #1032 perf regression: profiles saved without a transcript re-ran a FULL
@@ -977,13 +1707,23 @@ def _persist_profile_ref_text(profile_id: str, ref_text: str) -> None:
     from the row like a user-entered one. The guarded UPDATE only ever fills
     an empty column — it can never overwrite a transcript the user typed or a
     lock wrote — and a failure is logged, never raised (best-effort, same
-    contract as the transcribe itself)."""
+    contract as the transcribe itself).
+
+    ``replace`` is a cut legacy transcript (#3062) the new one may overwrite;
+    it only matches while the row still holds exactly that value.
+
+    The transcript belongs to the clip that was transcribed, so the row must
+    still be unlocked and, given ``ref_audio_file``, still point at that clip:
+    a lock or an audio replace that lands mid-transcribe (a lock may leave the
+    transcript empty, #3062) must not receive the old clip's words."""
     try:
         with db_conn() as conn:
             updated = conn.execute(
                 "UPDATE voice_profiles SET ref_text=? "
-                "WHERE id=? AND (ref_text IS NULL OR ref_text='')",
-                (ref_text, profile_id),
+                "WHERE id=? AND (ref_text IS NULL OR ref_text='' OR ref_text=?) "
+                "AND COALESCE(is_locked, 0)=0 "
+                "AND (? IS NULL OR ref_audio_path=?)",
+                (ref_text, profile_id, replace or "", ref_audio_file, ref_audio_file),
             ).rowcount
         if updated:
             event_bus.emit("profiles", {"action": "updated", "id": profile_id})
@@ -997,7 +1737,8 @@ def _persist_profile_ref_text(profile_id: str, ref_text: str) -> None:
 async def _finalize_generation(
     audio_tensor, sample_rate, *, text, history_mode, ref_audio_path,
     language, instruct, resolved_profile_id, used_seed, start_time,
-    already_marked=False,
+    already_marked=False, design_recipe=None, wav_bits=16, include_wav_bytes=False,
+    engine_id=None,
 ):
     """Shared tail of a successful generation: watermark → save WAV →
     history row (self-healing) → retention prune → event emit.
@@ -1033,10 +1774,48 @@ async def _finalize_generation(
         )
     gen_time = round(time.time() - start_time, 2)
 
-    audio_id = str(uuid.uuid4())[:8]
-    audio_filename = f"{audio_id}.wav"
-    audio_path = os.path.join(OUTPUTS_DIR, audio_filename)
-    _safe_torchaudio_save(audio_path, audio_tensor, sample_rate)
+    for _ in range(16):
+        audio_id = str(uuid.uuid4())[:8]
+        audio_filename = f"{audio_id}.wav"
+        audio_path = os.path.join(OUTPUTS_DIR, audio_filename)
+        try:
+            reservation = os.open(audio_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        os.close(reservation)
+        break
+    else:
+        raise OSError("Could not reserve a unique recording filename")
+    def _save_take():
+        try:
+            save_generation_wav(audio_path, audio_tensor, sample_rate, bits=wav_bits)
+            # Capture before creating the history row: concurrent retention cannot
+            # see or remove this take yet. Encoding and disk I/O stay off the loop.
+            return Path(audio_path).read_bytes() if include_wav_bytes else None
+        except Exception:
+            Path(audio_path).unlink(missing_ok=True)
+            raise
+
+    saving = asyncio.create_task(asyncio.to_thread(_save_take))
+    try:
+        response_bytes = await asyncio.shield(saving)
+    except asyncio.CancelledError:
+        # Cancelling an await cannot stop its writer thread. Wait for that
+        # thread before removing the unpublished take, including repeated
+        # cancellation from disconnect/shutdown, so it cannot recreate the WAV.
+        while not saving.done():
+            try:
+                await asyncio.shield(saving)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        try:
+            saving.result()
+        except Exception:
+            pass  # Preserve cancellation if the interrupted write also failed.
+        Path(audio_path).unlink(missing_ok=True)
+        raise
 
     audio_dur = round(audio_tensor.shape[-1] / sample_rate, 2)
 
@@ -1044,13 +1823,20 @@ async def _finalize_generation(
     # failure — e.g. "no such table: generation_history" on a DB that missed
     # schema init — must NOT 500 the user's generation. Self-heal the schema
     # once and retry; if it still fails, log and return the audio anyway.
+    take_mode = history_mode or ("clone" if ref_audio_path else "design")
+    if take_mode != "design":
+        design_recipe = None
+
+    # The whole text, not a prefix: a take can become a voice whose reference
+    # transcript is this text, and a cut one ends in words the take never
+    # finishes, which OmniVoice then speaks at every chunk seam (#3062).
     def _write_history():
         with db_conn() as conn:
             conn.execute(
-                "INSERT INTO generation_history (id, text, mode, language, instruct, profile_id, audio_path, duration_seconds, generation_time, seed, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (audio_id, text[:200], history_mode or ("clone" if ref_audio_path else "design"),
+                "INSERT INTO generation_history (id, text, mode, language, instruct, profile_id, audio_path, duration_seconds, generation_time, seed, design_recipe, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (audio_id, text, take_mode,
                  language or "Auto", instruct or "", resolved_profile_id,
-                 audio_filename, audio_dur, gen_time, used_seed, time.time())
+                 audio_filename, audio_dur, gen_time, used_seed, design_recipe, time.time())
             )
     try:
         _write_history()
@@ -1067,7 +1853,7 @@ async def _finalize_generation(
     # unbounded forever. Best-effort — a prune failure must never affect
     # the generation that just succeeded.
     try:
-        _prune_history_over_cap()
+        _prune_history_over_cap(keep_id=audio_id)
     except Exception as e:  # noqa: BLE001
         logger.warning("history retention prune failed (non-fatal): %s", e)
     event_bus.emit("generation_history", {"action": "created", "id": audio_id})
@@ -1080,6 +1866,10 @@ async def _finalize_generation(
 
         _ph("speech_generated", {
             "mode": history_mode,
+            "feature": history_mode if history_mode in ("convert", "sfx") else ("clone" if ref_audio_path else "design"),
+            "action": "generate",
+            "outcome": "complete",
+            **({"engine_id": engine_id} if engine_id else {}),
             "language": language or "auto",
             "duration_seconds": audio_dur,
             "gen_time_seconds": gen_time,
@@ -1096,6 +1886,7 @@ async def _finalize_generation(
         "filename": audio_filename,
         "duration": audio_dur,
         "gen_time": gen_time,
+        **({"_wav_bytes": response_bytes} if include_wav_bytes else {}),
     }
 
 
@@ -1104,180 +1895,118 @@ def _pcm16_b64(wav_tensor) -> str:
     wire format (same conversion as /ws/tts). N-D tensors take channel 0."""
     import base64
 
-    import torch
+    from services.audio_io import pcm16_mono
 
-    pcm = (wav_tensor * 32767).clamp(-32768, 32767).to(torch.int16)
-    while pcm.ndim > 1:
-        pcm = pcm[0]
-    return base64.b64encode(pcm.cpu().numpy().tobytes()).decode("ascii")
+    return base64.b64encode(pcm16_mono(wav_tensor).numpy().tobytes()).decode("ascii")
 
 
-# ── Remote GPU: this route is the producer the scheduler never had ─────────
-#
-# Picking a remote worker used to change a badge and nothing else — every
-# render still ran on this machine, which is the whole reported bug. The
-# decision is taken ONCE per request, through `services/gpu_gateway.py`, and
-# BEFORE anything local is loaded — for two reasons that are not
-# interchangeable: a render bound for the user's 4090 must not first pull a
-# multi-GB model into this machine's RAM, and it must not be refused by a gate
-# that asked whether THIS host has the accelerator the engine needs (a
-# CUDA-only engine on a Mac control plane is exactly the case remote workers
-# exist for).
-
-_REMOTE_OP = "tts"
-
-# The gateway's coarse phase → the sentence a user reads while someone else's
-# GPU works. A five-minute remote render otherwise shows the same bare spinner
-# as a local one, with no way to tell "queued behind another task" from
-# "downloading 5 GB of weights" from "actually generating".
-_REMOTE_PHASE_LABELS = {
-    "queued": "queued on {target}",
-    "loading": "loading model on {target}",
-    "running": "generating on {target}",
-    "uploading": "receiving audio from {target}",
-}
-
-
-class _LocalDecision:
-    """Stand-in for ``worker.routing.Decision`` meaning "run here".
-
-    Used only when the gateway cannot be imported at all, so a build without
-    it still renders instead of 500-ing.
-    """
-
-    remote = False
-    worker_id = None
-    label = "Local"
-    reason = ""
-
-
-_LOCAL_DECISION = _LocalDecision()
-
-
-def _routing_decision():
-    """Local or remote for this request — resolved once, never re-asked.
-
-    Asked once because the target is user-settable at any moment: a decision
-    that flipped between prewarm and dispatch would either warm an engine
-    nothing will use or dispatch remotely after paying a local cold load.
-    """
-    try:
-        from services import gpu_gateway
-
-        return gpu_gateway.decide(_REMOTE_OP)
-    except Exception:  # noqa: BLE001 — routing is advisory; local always works
-        logger.debug("remote routing unavailable; running locally", exc_info=True)
-        return _LOCAL_DECISION
-
-
-def _remote_only_local_call(target_label, reason=""):
-    """The local branch of a render whose local half was deliberately skipped.
-
-    ``gpu_gateway.run`` always takes a local callable — it is where rule 1
-    (pre-dispatch unavailability) lands. But this route skips every local
-    preparation step once the decision is remote, precisely so a job bound for
-    the 4090 does not first load gigabytes here, so there is no local render
-    left to fall back to.
-
-    The causes rule 1 actually covers — worker offline, disabled, not
-    approved, breaker open, remote workers switched off — are already answered
-    by ``decide()`` BEFORE that skip, and come back as a local decision with a
-    named reason. What is left is the narrow window where dispatch itself is
-    refused (a full queue, a task dropped between submit and wait). Saying so
-    and offering the local re-run is honest; silently returning nothing is not.
-    """
-    from services.gpu_gateway import RemoteJobFailed
-
-    def _refuse():
-        raise RemoteJobFailed(
-            reason or f"{target_label} could not take this render",
-            worker_label=target_label,
-            code="REMOTE_NOT_DISPATCHED",
-            hint="Run it on this machine instead, or pick another GPU.",
-        )
-
-    return _refuse
-
-
-def _remote_progress_frame(state, target):
-    """One gateway ``on_state`` payload → the NDJSON event the UI renders."""
-    phase = str((state or {}).get("phase") or "running")
-    try:
-        pct = max(0, min(100, round(float((state or {}).get("progress") or 0.0) * 100)))
-    except (TypeError, ValueError):
-        pct = 0
-    detail = _REMOTE_PHASE_LABELS.get(phase, _REMOTE_PHASE_LABELS["running"])
-    detail = detail.format(target=target)
-    if phase == "running" and pct:
-        detail = f"{detail} ({pct}%)"
-    return {
-        "type": "progress", "stage": phase, "percent": pct,
-        "target": target, "detail": detail,
-    }
-
-
-def _apply_routing_headers(headers, engine_notice, decision):
-    """Say where this render ran, on the notice channel that already exists.
-
-    ``X-OmniVoice-Routing`` / ``-Routing-Reason`` are already set for the #21
-    engine routing gate and already consumed as a de-duped one-time toast, so
-    "this ran on gpu2" and "your 4090 was asleep, this ran here" travel the
-    same wire rather than inventing a second one.
-
-    The engine notice wins on a local render: "the engine fell back to CPU"
-    explains the slowness the user is looking at, while the worker notice for
-    a local render is the quieter of the two. A remote render has no engine
-    notice at all — that gate answers for THIS host, and this host did nothing.
-    """
-    from services.engine_routing import header_safe_reason
-
-    notice = engine_notice
-    if decision is not None:
-        try:
-            from services.gpu_gateway import notice_for
-
-            worker_notice = notice_for(decision)
-        except Exception:  # noqa: BLE001 — a notice must never fail a render
-            worker_notice = None
-        if worker_notice and (getattr(decision, "remote", False) or not notice):
-            notice = worker_notice
-    if not notice:
+def _apply_routing_headers(headers, engine_notice):
+    """Attach the local engine-routing notice to a response."""
+    if not engine_notice:
         return headers
-    headers["X-OmniVoice-Routing"] = notice[0]
-    safe = header_safe_reason(notice[1]) if notice[1] else ""
+    from services.engine_routing import header_safe_reason
+    headers["X-OmniVoice-Routing"] = engine_notice[0]
+    safe = header_safe_reason(engine_notice[1]) if engine_notice[1] else ""
     if safe:
         headers["X-OmniVoice-Routing-Reason"] = safe
     return headers
 
+@router.get("/generate/budget")
+def generate_budget(engine: Optional[str] = None):
+    """Active generate budgets, so the UI's backstop follows operator overrides.
 
-@router.post("/generate")
+    ``engine`` (default: the active engine) selects the local route the
+    CPU-ceiling hint is reported for."""
+    from services.model_manager import generate_budget_s
+
+    return generate_budget_s(engine)
+
+
+def _parse_emotion_vector(raw: Optional[str]) -> Optional[list[float]]:
+    """Validate IndexTTS2's eight-dimensional emotion vector at the API boundary.
+
+    The engine expects [happy, angry, sad, afraid, disgusted, melancholic,
+    surprised, calm], each 0..1. Validate before loading any models so a
+    malformed request does not occupy GPU memory.
+    """
+    if raw is None or not raw.strip():
+        return None
+    import json
+    import math
+
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422, detail="Emotion vector must be a JSON array of eight numbers."
+        ) from exc
+    if not isinstance(value, list) or len(value) != 8:
+        raise HTTPException(
+            status_code=422, detail="Emotion vector must contain exactly eight values."
+        )
+    if any(
+        isinstance(item, bool)
+        or not isinstance(item, (int, float))
+        # Compare integer bounds *before* converting to a float: a valid
+        # 400-digit JSON integer exceeds float's range and math.isfinite()
+        # would otherwise raise OverflowError (500 instead of HTTP 422).
+        or not 0 <= item <= 1
+        or not math.isfinite(item)
+        for item in value
+    ):
+        raise HTTPException(
+            status_code=422, detail="Each emotion vector value must be a number from 0 to 1."
+        )
+    return [float(item) for item in value]
+
+
+@router.post("/generate", dependencies=[Depends(require_consumer)])
 async def generate_speech(
     text: str = Form(...),
     language: Optional[str] = Form(None),
     ref_audio: Optional[UploadFile] = File(None),
     ref_text: Optional[str] = Form(None),
     instruct: Optional[str] = Form(None),
+    # Voice Design draft (JSON: description + picks) kept with a design take for
+    # reopening it later. Validated and re-derived server-side; never used to synthesise.
+    design_recipe: Optional[str] = Form(None),
     duration: Optional[float] = Form(None),
-    num_step: int = Form(16),
+    num_step: Optional[int] = Form(None),
     guidance_scale: float = Form(2.0),
     speed: float = Form(1.0),
     t_shift: Optional[float] = Form(None),
     denoise: bool = Form(True),
-    postprocess_output: bool = Form(True),
+    postprocess_output: Optional[bool] = Form(None),
     layer_penalty_factor: Optional[float] = Form(None),
     position_temperature: Optional[float] = Form(None),
     class_temperature: Optional[float] = Form(None),
+    # IndexTTS2 cloning: emotion timbre is independent of the speaker reference.
+    # Optional; existing engines and requests retain their previous behavior.
+    emo_text: Optional[str] = Form(None, max_length=500),
+    emo_alpha: Optional[float] = Form(None, ge=0.0, le=1.0),
+    emo_vector: Optional[str] = Form(None),
+    # #3422: a Stories line's [emotion:] direction (previews and stems), applied
+    # exactly as the full render applies it; ignored by engines without emotion.
+    emotion: Optional[str] = Form(None, max_length=200),
     profile_id: Optional[str] = Form(None),
     seed: Optional[int] = Form(None),
     effect_preset: str = Form("broadcast"),
+    wav_bits: Literal["16", "24", "32"] = Form("16"),
     engine: Optional[str] = Form(None),
+    # #2938: one of the engine's built-in voices (``preset_voices`` in the engine
+    # list). Only for engines that ship presets and no cloning reference.
+    preset_voice: Optional[str] = Form(None),
     # Wave 1.2 — unlimited-length generation: long text is split at sentence
     # boundaries and crossfaded. 0 disables chunking (whole text to engine).
     max_chunk_chars: int = Form(800, ge=0),
     crossfade_ms: int = Form(50, ge=0, le=1000),
+    # Optional silence at blank lines, and per-chunk engine-padding trim — the Audiobook join controls
+    # for one-shot generation. All off by default: renders are unchanged.
+    paragraph_gap_ms: int = Form(0, ge=0, le=5000),
+    trim_engine_silence: bool = Form(False),
     # Expressive-TTS Spec 01: apply the user pronunciation dictionary + inline
-    # [[…]] overrides to the text before synthesis. Default ON; the global
-    # OMNIVOICE_PRONUNCIATION pref can disable it for power users. Omitting it
+    # [[…]] overrides to the text before synthesis. Default ON; the
+    # OMNIVOICE_PRONUNCIATION env var can disable it for power users. Omitting it
     # with an empty dictionary is byte-identical to legacy behavior.
     pronounce: bool = Form(True),
     # Streaming preview: when true, the response is application/x-ndjson —
@@ -1289,6 +2018,12 @@ async def generate_speech(
     # (text-level chunking, no per-engine token streaming).
     stream: bool = Form(False),
 ):
+    """Generate a voice take through the selected TTS engine.
+
+    Validate engine-specific emotion conditioning before loading models,
+    resolve saved voice references, and send the same controls through
+    classic WAV and streaming generation.
+    """
     # #502: NFC-normalize the input text so decomposed (NFD) diacritics — common
     # in pasted Vietnamese and other Latin-with-marks text — are composed to the
     # single codepoints the tokenizer/model expect, instead of base-letter +
@@ -1297,6 +2032,15 @@ async def generate_speech(
     # (utils/duration.py) so the estimate and the synthesis see the same text.
     import unicodedata
     text = unicodedata.normalize("NFC", text)
+
+    from services.generate_markup import JoinOptions, plan_spans
+
+    joins = JoinOptions(paragraph_gap_ms, trim_engine_silence)
+    try:
+        # Refuse an over-long silence budget before any model or GPU work.
+        plan_spans(text, joins)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     # ── Engine resolution (issue #312) ──────────────────────────────────────
     # The request runs on the engine selected in Settings (POST /engines/select,
@@ -1309,6 +2053,9 @@ async def generate_speech(
     )
 
     engine_id = engine or active_backend_id()
+    from services.performance_profiles import tts_defaults
+
+    sampling_defaults = tts_defaults(engine_id)
     try:
         backend_cls = get_backend_class(engine_id)
     except ValueError:
@@ -1319,6 +2066,57 @@ async def generate_speech(
                 "See GET /engines/tts for the list of valid engine ids."
             ),
         )
+    if num_step is None:
+        num_step = sampling_defaults.get("num_step", 16)
+    if postprocess_output is None:
+        postprocess_output = sampling_defaults.get("postprocess_output", True)
+    # Validate expressive controls before model loads or GPU routing. A
+    # request must not silently lose emotion when switching to an engine
+    # without this capability, or send conflicting emotion sources.
+    import math
+
+    emotion_vector = _parse_emotion_vector(emo_vector)
+    emotion_text = (emo_text or "").strip() or None
+    if emo_alpha is not None and not math.isfinite(emo_alpha):
+        raise HTTPException(status_code=422, detail="Emotion strength must be finite.")
+    if emotion_text and emotion_vector is not None:
+        raise HTTPException(
+            status_code=422, detail="Choose an emotion description OR an emotion vector."
+        )
+    # A line's emotion (#3422) takes the strength just as a description does.
+    if emo_alpha is not None and not emotion_text and not (emotion or "").strip():
+        raise HTTPException(
+            status_code=422, detail="Emotion strength requires an emotion description."
+        )
+    if (emotion_text or emotion_vector is not None) and not getattr(
+        backend_cls, "supports_emotion", False
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{engine_id} does not support emotion controls. Choose IndexTTS2.",
+        )
+    emotion_kwargs = {}
+    if emotion_vector is not None:
+        emotion_kwargs["emo_vector"] = emotion_vector
+    elif emotion_text:
+        emotion_kwargs["emo_text"] = emotion_text
+        if emo_alpha is not None:
+            emotion_kwargs["emo_alpha"] = emo_alpha
+
+    # Before any routing, eviction or load, and for remote renders too: the
+    # licence is accepted by the user asking for the audio. Raises the 403.
+    from services.tts_backend import ensure_engine_licence
+    ensure_engine_licence(backend_cls)
+
+    # A design request on an engine that needs a reference clip would only
+    # fail inside the engine, after a model load, and a reference on an
+    # engine that can't clone would be silently dropped. Say so before any work.
+    _refused = _conditioning_refusal(
+        backend_cls, profile_id=profile_id, has_ref_audio=ref_audio is not None,
+        instruct=instruct, seed=seed, design_recipe=design_recipe,
+    )
+    if _refused:
+        raise HTTPException(status_code=422, detail=_refused)
 
     # Crash forensics (#1164): a generate is exactly the kind of work an OOM
     # kill lands on — record it (engine id only, never the text) so an
@@ -1326,89 +2124,93 @@ async def generate_speech(
     from core.run_sentinel import touch_activity
     touch_activity("generate", engine_id)
 
-    # ── Where does this render run? Asked once, here, because every line
-    # between this point and the dispatch below is preparation of THIS
-    # machine's GPU — model eviction, a multi-GB load, a host-capability gate.
-    # None of it applies to a render that belongs on the user's other box, and
-    # running it anyway is how "I selected gpu2" ended up meaning "the Mac did
-    # the work after loading the model twice".
-    _decision = _routing_decision()
-    _remote = bool(getattr(_decision, "remote", False))
-    _target_label = getattr(_decision, "label", "") or "the chosen worker"
-
     _model = None
     _backend = None
     _engine_min_vram_gb = getattr(backend_cls, "min_vram_gb", 0.0)
     _routing_notice = None
-    # Remote renders deliberately skip this host's capability gate. Keep the
-    # local fallback call's timeout device-neutral so the closure is valid
-    # without pretending the control plane describes the remote worker.
     _routing = {"effective_device": None}
+    _routing_hardware_family = None
+    _routing_vram_gb = None
 
-    if not _remote:
-        # Single-active-engine memory discipline: hand back any OTHER resident
-        # TTS engine's model before loading this one, so switching engines (or
-        # a per-request engine= override, which bypasses /engines/select
-        # entirely) doesn't stack two multi-GB models in memory — the
-        # accumulation behind the 16 GB-Mac OOM deaths. No-op when nothing else
-        # is resident, so steady-state single-engine use pays nothing. Opt out:
-        # OMNIVOICE_SINGLE_ENGINE_RESIDENT=0.
-        from services.engine_memory import evict_other_tts_engines
-        await evict_other_tts_engines(engine_id)
+    # Single-active-engine memory discipline: hand back any OTHER resident
+    # TTS engine's model before loading this one, so switching engines (or
+    # a per-request engine= override, which bypasses /engines/select
+    # entirely) doesn't stack two multi-GB models in memory — the
+    # accumulation behind the 16 GB-Mac OOM deaths. No-op when nothing else
+    # is resident, so steady-state single-engine use pays nothing. Opt out:
+    # OMNIVOICE_SINGLE_ENGINE_RESIDENT=0.
+    from services.engine_memory import evict_other_tts_engines
+    await evict_other_tts_engines(engine_id)
 
-        # Non-blocking breadcrumb: if free memory is already low before this
-        # load, log it. A later OOM kill (the 16 GB-Mac class) then has a trail
-        # pointing at the load that tipped it, instead of a silent process
-        # death. Never blocks — the OS can reclaim cache, and a hard refuse
-        # would brick legitimate loads.
+    # Non-blocking breadcrumb: if free memory is already low before this
+    # load, log it. A later OOM kill (the 16 GB-Mac class) then has a trail
+    # pointing at the load that tipped it, instead of a silent process
+    # death. Never blocks — the OS can reclaim cache, and a hard refuse
+    # would brick legitimate loads.
+    try:
+        from services.memory_budget import log_if_low
+
+        log_if_low(f"TTS load ({engine_id})")
+    except Exception:
+        pass
+
+    # VRAM eviction runs in get_model()'s warm-return path now, so every
+    # native TTS generate (this route, WS TTS, dub, batch, audiobook) is
+    # covered.
+    if backend_cls is OmniVoiceBackend:
+        # VoiceStudio keeps its native path: it carries the full advanced
+        # parameter surface (t_shift, layer/position/class controls) that
+        # the generic adapter protocol doesn't. Byte-identical behavior.
+        _model = await get_model()
+    else:
         try:
-            from services.memory_budget import log_if_low
+            ok, msg = await asyncio.to_thread(backend_cls.is_available)
+        except Exception as exc:
+            ok, msg = False, f"{type(exc).__name__}: {exc}"
+        if not ok:
+            raise HTTPException(
+                status_code=400,
+                detail=f"TTS engine '{engine_id}' is not available: {_mask_hf_tokens(msg)}",
+            )
+        # Reuse the per-process instance cache shared with the engine
+        # health-check route so weights load once, not per request.
+        from api.routers.engines import _get_engine_instance
+        _backend = _get_engine_instance(backend_cls)
 
-            log_if_low(f"TTS load ({engine_id})")
-        except Exception:
-            pass
+    preset_voice = (preset_voice or "").strip() or None
+    if preset_voice:
+        from services.tts_backend import preset_voices_of
+        _presets = preset_voices_of(backend_cls)
+        if getattr(backend_cls, "id", None) == "mlx-audio":
+            # Per selected model, as /engines lists them (#4344).
+            _presets = backend_cls().active_preset_voices()
+        if not _presets:
+            preset_voice = None  # engine has no presets: ignore, like other engine-specific fields
+        elif preset_voice not in _presets:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown preset voice {preset_voice!r}. Valid: {', '.join(_presets)}",
+            )
 
-        # VRAM eviction runs in get_model()'s warm-return path now, so every
-        # native TTS generate (this route, WS TTS, dub, batch, audiobook) is
-        # covered.
-        if backend_cls is OmniVoiceBackend:
-            # VoiceStudio keeps its native path: it carries the full advanced
-            # parameter surface (t_shift, layer/position/class controls) that
-            # the generic adapter protocol doesn't. Byte-identical behavior.
-            _model = await get_model()
-        else:
-            try:
-                ok, msg = backend_cls.is_available()
-            except Exception as exc:
-                ok, msg = False, f"{type(exc).__name__}: {exc}"
-            if not ok:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"TTS engine '{engine_id}' is not available: {_mask_hf_tokens(msg)}",
-                )
-            # Reuse the per-process instance cache shared with the engine
-            # health-check route so weights load once, not per request.
-            from api.routers.engines import _get_engine_instance
-            _backend = _get_engine_instance(backend_cls)
-
-        # ── Routing gate (#21 — no silent CPU fallback). Computed ONCE per
-        # request (host caps are constant; the per-request engine= override
-        # bypasses the /engines/select gate, so this is the only place it's
-        # enforced for synth). Local only, and deliberately: it asks what THIS
-        # host can accelerate, and a remote render is precisely the case where
-        # that answer is none of the question — a CUDA-only engine sent to a
-        # 4090 from a Mac control plane would be refused by a gate describing
-        # a machine that is about to do nothing.
-        from core.device_caps import detect_host_caps
-        from services.engine_routing import resolve_routing, routing_notice
-        _routing = resolve_routing(
-            getattr(backend_cls, "gpu_compat", ("cpu",)), detect_host_caps(),
-            _engine_min_vram_gb,
-        )
-        if _routing["routing_status"] == "unavailable":
-            # The engine needs an accelerator this host lacks and has no CPU path.
-            raise HTTPException(status_code=400, detail=_routing["routing_reason"])
-        _routing_notice = routing_notice(_routing)  # (status, reason) or None
+    # ── Routing gate (#21 — no silent CPU fallback). Computed ONCE per
+    # request (host caps are constant; the per-request engine= override
+    # bypasses the /engines/select gate, so this is the only place it's
+    # enforced for synth).
+    from core.device_caps import detect_host_caps
+    from services.engine_routing import (
+        routing_notice,
+        runtime_compute_profile_async,
+    )
+    _routing = await runtime_compute_profile_async(
+        backend_cls, detect_host_caps()
+    )
+    _engine_min_vram_gb = _routing["min_vram_gb"]
+    _routing_hardware_family = _routing.get("runtime_hardware_family")
+    _routing_vram_gb = _routing.get("runtime_vram_gb")
+    if _routing["routing_status"] == "unavailable":
+        # The engine needs an accelerator this host lacks and has no CPU path.
+        raise HTTPException(status_code=400, detail=_routing["routing_reason"])
+    _routing_notice = routing_notice(_routing)  # (status, reason) or None
 
     # ── #1033/#1037: warm the engine under the LOAD budget, not the generate
     # budget. A cold adapter lazily loads (and possibly downloads multi-GB
@@ -1418,14 +2220,11 @@ async def generate_speech(
     # measured it: 0% GPU util for the full 300s). Model loading gets its own,
     # larger budget (OMNIVOICE_MODEL_LOAD_TIMEOUT, default 1200s) — the same
     # split get_model() already has for the native engine. Once warm, this is
-    # a no-op per request. A remote render gets the same two-phase split from
-    # the worker, under the assignment's own model-load deadline.
+    # a no-op per request.
     if _backend is not None:
         from services import gpu_gateway
         try:
-            await gpu_gateway.prewarm(
-                _REMOTE_OP, backend=_backend, engine=engine_id, decision=_decision,
-            )
+            await gpu_gateway.prewarm(backend=_backend, engine=engine_id)
         # Builtin TimeoutError base, not GpuJobTimeoutError — reload-proof
         # class identity (see the twin catch in openai_compat.py).
         except (TimeoutError, gpu_gateway.ModelLoadTimeout) as exc:
@@ -1435,18 +2234,43 @@ async def generate_speech(
                 detail=(
                     f"TTS engine '{engine_id}' did not finish loading within its "
                     f"model-load budget — on a first run this usually means the "
-                    f"weight download is slow or stalled (check Model Catalogue → Models "
+                    f"weight download is slow or stalled (check the engine's Weights list in Model Catalogue "
                     f"for progress), not that generation failed. Retry once the "
                     f"model shows as installed."
                 ),
+                headers={"Retry-After": "30", "X-OmniVoice-Retryable": "true"},
             ) from exc
+        except HTTPException:
+            raise
+        # #2298: everything else the load can raise. A JSONResponse rather than
+        # an HTTPException because the classified `hint` / `docs_topic` are
+        # top-level keys the client already reads off a failure body, and
+        # HTTPException would bury them under `detail`. The global 500 handler
+        # produced exactly this shape — the only thing that changes is that the
+        # reply now names the engine and the model load, and arrives as a 503
+        # the client can treat as retryable instead of a crash.
+        except Exception as exc:
+            if type(exc).__name__ == "ModelLoadInterruptedByShutdown":
+                raise
+            from core.public_errors import model_load_failure
+
+            logger.error("engine model load failed")
+            return JSONResponse(
+                status_code=503,
+                content=model_load_failure(engine_id, exc),
+                headers={"Retry-After": "30", "X-OmniVoice-Retryable": "true"},
+            )
 
     ref_audio_path = None
     cleanup_ref = False
     ref_lease = None
     used_seed = seed
     resolved_profile_id = None
+    # True when `language` was filled from the selected profile (not the request).
+    language_from_profile = False
     history_mode = None  # profile.kind when a profile drives; else inferred at insert
+    # Malformed or absent recipes become NULL; they never fail the take.
+    stored_design_recipe = _design_recipe_json(design_recipe)
     # #1032: profile id to persist an auto-transcribed reference transcript to.
     # Set only for a plain (unlocked) clone profile whose stored ref_text is
     # empty — the case where every /generate re-ran a full ASR model load +
@@ -1455,92 +2279,86 @@ async def generate_speech(
     # transcript paired with the original reference); design profiles are
     # excluded (a re-render replaces the sample, stranding a stale transcript).
     persist_ref_text_profile_id = None
+    persist_replace_ref_text = None
+    persist_ref_audio_file = None
+    # A transcript the caller sent, before a profile fills in its stored one:
+    # an explicit transcript on an over-long clip gets the actionable 400
+    # below instead of being silently dropped at the engine boundary (#2281).
+    request_ref_text = strip_script_markup(ref_text)
 
     if profile_id:
         with db_conn() as conn:
             row = conn.execute("SELECT * FROM voice_profiles WHERE id=?", (profile_id,)).fetchone()
         if row:
-            resolved_profile_id = profile_id
-            # `kind` is authoritative (0005): 'design' profiles condition on
-            # their deterministic rendered sample + instruct; 'clone' on the
-            # user's reference. Lock always wins (it pins a specific take).
-            # Rows from pre-0004 DBs mid-upgrade may lack the column → fall
-            # back to the legacy is_locked/instruct inference.
-            try:
-                profile_kind = row["kind"] or "clone"
-            except (KeyError, IndexError):
-                profile_kind = "design" if (row["instruct"] and not row["is_locked"] and not row["ref_audio_path"]) else "clone"
-            history_mode = profile_kind
-            if row["is_locked"] and row["locked_audio_path"]:
-                ref_audio_path = os.path.join(VOICES_DIR, row["locked_audio_path"])
-                if not ref_text:
-                    ref_text = row["ref_text"]
-                if not instruct:
-                    instruct = _profile_instruct(row)
-                if used_seed is None and row["seed"] is not None:
-                    used_seed = row["seed"]
-            elif profile_kind == "design":
-                # Rendered sample (if present) carries the voice identity;
-                # instruct alone is the fallback for legacy archetype rows.
-                ref_audio_path = os.path.join(VOICES_DIR, row["ref_audio_path"]) if row["ref_audio_path"] else None
-                if ref_audio_path and not ref_text and row["ref_text"]:
-                    ref_text = row["ref_text"]
-                if not instruct:
-                    instruct = _profile_instruct(row)
-                if used_seed is None and row["seed"] is not None:
-                    used_seed = row["seed"]
-            elif row["instruct"] and not row["is_locked"] and not row["ref_audio_path"]:
-                # Legacy design-shaped row (pre-0004 archetype materialization
-                # failure path): instruct-only conditioning.
-                if not instruct:
-                    instruct = _profile_instruct(row)
-                if used_seed is None and row["seed"] is not None:
-                    used_seed = row["seed"]
-            else:
-                ref_audio_path = os.path.join(VOICES_DIR, row["ref_audio_path"]) if row["ref_audio_path"] else None
-                if not ref_text and row["ref_text"]:
-                    ref_text = row["ref_text"]
-                elif ref_audio_path and not ref_text:
-                    # Empty stored transcript → the auto-transcribe below will
-                    # run; cache its result onto the profile so it runs ONCE,
-                    # not on every generate (#1032 perf regression).
-                    persist_ref_text_profile_id = profile_id
-                if not instruct and row["instruct"]:
-                    instruct = row["instruct"]
-                if used_seed is None and row["seed"] is not None:
-                    used_seed = row["seed"]
-            if language == "Auto":
-                language = None
-            # #533: a profile's stored language must drive generation when the
-            # request didn't pin one. Without this the German (etc.) archetype
-            # generates with language=None and the model drifts to English —
-            # even though the archetype PREVIEW renders correctly (archetypes.py
-            # passes the language). An EXPLICIT non-Auto request language still
-            # wins; we only fill the gap. `row` is a sqlite3.Row, so guard the
-            # column lookup for pre-language DBs mid-upgrade.
-            if language is None:
-                try:
-                    prof_lang = row["language"]
-                except (KeyError, IndexError):
-                    prof_lang = None
-                if prof_lang and prof_lang != "Auto":
-                    language = prof_lang
+            # Shared with POST /convert — see _resolve_profile_conditioning
+            # for the resolution rules (kind-authoritative, lock wins, #533
+            # language fill, #1032 transcript-cache signal).
+            _cond = _resolve_profile_conditioning(
+                row, ref_text=ref_text, instruct=instruct, seed=used_seed,
+                language=language, engine_id=engine_id,
+            )
+            # An edited design is a new voice, not a take of this profile.
+            resolved_profile_id = None if _cond["diverged"] else profile_id
+            history_mode = _cond["kind"]
+            ref_audio_path = _cond["ref_audio_path"]
+            ref_text = _cond["ref_text"]
+            instruct = _cond["instruct"]
+            used_seed = _cond["seed"]
+            language = _cond["language"]
+            language_from_profile = _cond["language_from_profile"]
+            if _cond["persist_ref_text"]:
+                persist_ref_text_profile_id = profile_id
+                persist_replace_ref_text = _cond.get("replace_ref_text")
+                persist_ref_audio_file = _cond.get("ref_audio_file")
     elif ref_audio is not None:
         try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as f:
+            suffix = _ref_upload_suffix(ref_audio.filename)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f:
                 f.write(await ref_audio.read())
                 ref_audio_path = f.name
                 cleanup_ref = True
                 ref_lease = _TempReferenceLease(ref_audio_path)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
+    # Script markup is never spoken, so it is never part of a transcript (#3062).
+    ref_text = strip_script_markup(ref_text) or None
+    # After the profile settles the voice's instruct, so a direction engine adds
+    # the emotion to it, as the render does.
+    if emotion and emotion.strip():
+        from services.expression import apply_span_emotion
+        instruct = apply_span_emotion(backend_cls, emotion_kwargs, instruct,
+                                      emotion.strip(), emo_alpha)
+
+    # #2281: an engine that picks the best passage of a long clip itself
+    # (OmniVoice) cannot align a whole-clip transcript. A transcript typed on
+    # this request gets the actionable error before any work starts; a missing
+    # one is left missing, because transcribing the full clip here produced
+    # exactly the transcript the engine then rejected — and persisted it.
+    ref_picks_own_passage = False
+    if ref_audio_path:
+        from services.tts_backend import reference_duration_s
+
+        _ref_max = getattr(backend_cls, "max_ref_seconds", None)
+        if getattr(backend_cls, "ref_strategy", None) == "best_window" and _ref_max:
+            # Off the event loop: non-WAV clips decode through ffmpeg.
+            _ref_seconds = await asyncio.to_thread(reference_duration_s, ref_audio_path)
+            ref_picks_own_passage = _ref_seconds is not None and _ref_seconds > _ref_max
+            if ref_picks_own_passage and request_ref_text:
+                from omnivoice.utils.audio import clone_ref_transcript_too_long_message
+
+                if cleanup_ref and ref_lease is not None:
+                    ref_lease.finish_request()
+                raise HTTPException(
+                    status_code=400,
+                    detail=clone_ref_transcript_too_long_message(_ref_seconds),
+                )
 
     # #308: a transcript-less reference is transcribed with the active ASR
     # backend (whisperx / faster-whisper / mlx-whisper) instead of the model's
     # built-in transformers pipeline, which cannot load whisper-large-v3-turbo
     # on transformers 5.3. On failure ref_text stays None and the model's
-    # fallback behaves exactly as before.
-    if ref_audio_path and not ref_text:
+    # installed-only fallback can try without downloading another ASR model.
+    if ref_audio_path and not ref_text and not ref_picks_own_passage:
         from services.asr_backend import transcribe_reference
         # Same #730 hang risk as any whisperx transcribe — bound + reset the pool
         # so a wedged reference transcribe can't brick the backend. This path is
@@ -1571,7 +2389,36 @@ async def generate_speech(
         # load + transcribe above happens once per profile, not per generate.
         # Only fills an empty column — a user-entered transcript always wins.
         if ref_text and persist_ref_text_profile_id:
-            _persist_profile_ref_text(persist_ref_text_profile_id, ref_text)
+            _persist_profile_ref_text(
+                persist_ref_text_profile_id, ref_text, replace=persist_replace_ref_text,
+                ref_audio_file=persist_ref_audio_file,
+            )
+
+    # #2764: choosing the best 15 s window of a long reference runs the
+    # installed recognizer over several windows — minutes on a CPU. Inside the
+    # engine call that time was billed to the generate budget and the job was
+    # abandoned ("exceeded 300s") before synthesis began. Do it here, on its own
+    # floor-scaled budget; the engine then recalls the remembered choice. Best
+    # effort: a timeout leaves the engine to rank inline exactly as before.
+    if ref_audio_path and ref_picks_own_passage and backend_cls is OmniVoiceBackend:
+        from services.tts_backend import prepare_reference_passage
+
+        try:
+            from omnivoice.utils.audio import CLONE_REF_MAX_WINDOWS
+
+            await _run_with_reference_lease(
+                ref_lease,
+                lambda release: run_on_gpu_pool_guarded(
+                    functools.partial(prepare_reference_passage, ref_audio_path),
+                    what="Reference passage selection",
+                    timeout=CLONE_REF_MAX_WINDOWS * _generate_timeout_s(
+                        "", execution_device=_routing["effective_device"]
+                    ),
+                    on_abandon=release,
+                )
+            )
+        except TimeoutError as e:
+            logger.warning("reference passage selection hung (%s); engine will rank inline", e)
 
     # #526: materialize a concrete seed when none was supplied (and no profile
     # pinned one) so the take is reproducible and we can hand it back via the
@@ -1581,114 +2428,35 @@ async def generate_speech(
     if used_seed is None:
         used_seed = random.randint(0, 2**31 - 1)
 
-    # Engine-agnostic text normalization (junk strip, numbers→words,
-    # abbreviations) — AFTER `language` is fully resolved, and BEFORE the
-    # pronunciation dictionary so user dictionary entries operate on
-    # normalized text and respellings are never re-mangled (ordering rationale
-    # in services/text_normalization.py). Pref-gated (default ON), idempotent,
-    # never raises; applied exactly once per request, at this choke point.
-    from services.text_normalization import normalize_for_tts
-    text = normalize_for_tts(text, language)
+    # Auto is a UI/API choice, not a language token for engines.
+    if isinstance(language, str) and language.strip().lower() == "auto":
+        language = None
 
-    # Expressive-TTS Spec 01: apply the user pronunciation dictionary + inline
-    # [[…]] one-off overrides to the text, here — AFTER `language` is fully
-    # resolved (a profile may fill it above) so per-language entries match the
-    # real render language, and BEFORE the text reaches either inference path
-    # (native VoiceStudio or a pluggable backend) and the chunk splitter. This is
-    # the single point user text → normalized text → model, so the transform
-    # covers generate for every engine. Pure text substitution → identical on
-    # mac/Win/Linux. A disabled pref or empty dictionary is a pass-through, so
-    # plain text stays byte-identical (#G5 backward-compat).
-    from core import prefs as _prefs
-    _pron_env = os.environ.get("OMNIVOICE_PRONUNCIATION")
-    if _pron_env is not None:
-        # Env wins (power-user override); "0"/"false"/"no"/"off" disable it.
-        _pron_enabled = _pron_env.strip().lower() not in ("0", "false", "no", "off", "")
-    else:
-        _pron_enabled = bool(_prefs.get("pronunciation_enabled", True))
-    if pronounce and _pron_enabled:
-        from services.pronunciation import apply_pronunciation, load_entries_from_db
+    # Resolve the final language and voice first; prepare spoken text once
+    # before native/streaming inference and chunking. Inline choices remain
+    # active even when the request disables saved dictionary entries.
+    try:
+        from services.pronunciation import prepare_speech_text
+        text = await asyncio.to_thread(
+            prepare_speech_text, text, language, profile_id=resolved_profile_id,
+            dictionary=pronounce and pronunciation_enabled(),
+        )
+        # Respellings can add blank lines: re-check the silence budget on the
+        # text the engine will get, so an over-long plan is a 400, not a 500.
         try:
-            _pron_rows = load_entries_from_db()
-        except Exception:  # noqa: BLE001 — table missing / DB locked → no-op
-            _pron_rows = []
-        text = apply_pronunciation(text, _pron_rows, language)
-    else:
-        # Even with the dictionary off, inline [[…]] overrides are an explicit,
-        # in-text authoring choice → always honored (and never left as literal
-        # double-bracket text the model would mispronounce).
-        from services.pronunciation import apply_inline_overrides
-        text = apply_inline_overrides(text)
+            plan_spans(text, joins)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+    except BaseException:
+        # Preparation precedes the classic/streaming cleanup scopes. It never
+        # reads the uploaded reference, so cancellation can release it now.
+        if cleanup_ref and ref_lease is not None:
+            ref_lease.finish_request()
+        raise
 
     start_time = time.time()
 
-    # ── The remote assignment ───────────────────────────────────────────────
-    # Built even for a local render (it costs a dict) so the gateway owns the
-    # branch rather than this route owning two of them.
-    #
-    # The worker runs the ENTIRE render as one op — sentence split, per-chunk
-    # generate at ``seed + i``, crossfaded concat, effect chain, provenance
-    # mark — because dispatching a chunk at a time would pay a round trip, a
-    # progress lease and a slot per sentence against a worker whose
-    # concurrency defaults to 1. So every knob that shapes the local render has
-    # to be on the wire: a missing one is not an error, it is remote audio that
-    # quietly differs from local audio (no sentence splitting, no per-chunk
-    # seed variation, no crossfade).
     from services import gpu_gateway
-    from services.watermark import is_enabled as _watermark_enabled
-
-    _remote_params = {
-        "text": text,
-        "language": None if (language and language.lower() == "auto") else language,
-        "ref_audio": ref_audio_path,
-        "ref_text": ref_text,
-        "instruct": instruct,
-        "duration": duration,
-        "speed": speed,
-        "num_step": num_step,
-        "guidance_scale": guidance_scale,
-        "denoise": denoise,
-        "postprocess_output": postprocess_output,
-        "t_shift": t_shift,
-        "layer_penalty_factor": layer_penalty_factor,
-        "position_temperature": position_temperature,
-        "class_temperature": class_temperature,
-        "seed": used_seed,
-        "max_chunk_chars": max_chunk_chars,
-        "crossfade_ms": crossfade_ms,
-        "effect_preset": effect_preset,
-        # The requesting user's provenance preference, not the GPU owner's.
-        "watermark": bool(_watermark_enabled()),
-    }
-    _remote_call = gpu_gateway.RemoteCall(
-        engine=engine_id, operation=_REMOTE_OP, params=_remote_params,
-    )
-
-    async def _render_on_worker(on_state=None):
-        """One whole render on the chosen worker → ``(tensor, sample_rate)``.
-
-        The audio comes back already effect-chained and provenance-marked: the
-        worker mirrors the local order (split → generate → concat → effects →
-        mark) so a remote take and a local take of the same request differ
-        only in which GPU produced them.
-        """
-        waveform, sample_rate = await gpu_gateway.run(
-            _REMOTE_OP,
-            local=gpu_gateway.LocalCall(
-                _remote_only_local_call(_target_label),
-                what="TTS generate",
-                timeout=_generate_timeout_s(text, execution_device=_routing["effective_device"]),
-                min_vram_gb=_engine_min_vram_gb,
-            ),
-            remote=_remote_call,
-            decision=_decision,
-            on_state=on_state,
-        )
-        if getattr(waveform, "ndim", 2) == 1:
-            # `_safe_torchaudio_save` and the local paths deal in
-            # (channels, samples); a mono artifact reads back flat.
-            waveform = waveform.unsqueeze(0)
-        return waveform, sample_rate
 
     # ── Streaming preview (feat: streaming-tts-preview) ─────────────────────
     # Long scripts used to mean staring at a spinner until the ENTIRE render
@@ -1699,160 +2467,16 @@ async def generate_speech(
     # the SAME concat → effect-chain → watermark → save → history pipeline as
     # the classic path, so the on-disk take is identical to a non-streamed
     # one. [pause]-marker inputs and single-chunk (short) texts keep their
-    # unchanged single-shot pipeline and stream as one chunk. All prep above
+    # unchanged single-shot pipeline and stream as one chunk (that pipeline
+    # still splits each long [pause] span into sentence chunks). All prep above
     # (engine warm under the #1039 model-load budget, routing gate, profile /
     # seed / normalization) already ran, so per-chunk jobs spend the generate
     # budget on generation only — and each chunk gets its own budget, so a
     # long script can't time out merely for being long.
-    if stream and _remote:
-        # ── Remote: the streaming PREVIEW is off, the render still streams ──
-        # Progressive playback needs per-chunk dispatch, and per-chunk dispatch
-        # to a worker means a round trip, a progress lease and a slot for every
-        # sentence, serialised by a default concurrency of 1. So the render
-        # goes as ONE op and there is no first chunk to play early.
-        #
-        # The NDJSON channel stays open anyway, because the desktop UI asks for
-        # it whenever auto-play is on — which is the default. Answering with
-        # the classic WAV shape here would make the client fall back to a
-        # LOCAL re-render, i.e. exactly the bug this phase exists to fix: the
-        # user picks gpu2, clicks Synthesize, and their laptop does the work.
-        # What flows down it instead is coarse progress from the worker, then
-        # the finished take as a single chunk.
-        _remote_headers = _apply_routing_headers(
-            {"X-Seed": str(used_seed) if used_seed is not None else "",
-             "Cache-Control": "no-cache"},
-            None, _decision,
-        )
-
-        _progress_q: asyncio.Queue = asyncio.Queue()
-
-        def _push_progress(event):
-            # Called from the control plane's own loop; never let a progress
-            # frame break a render that is otherwise going fine.
-            try:
-                _progress_q.put_nowait(dict(event or {}))
-            except Exception:  # noqa: BLE001
-                logger.debug("dropped a remote progress frame", exc_info=True)
-
-        async def _remote_stream_events():
-            import json
-
-            def _line(obj) -> bytes:
-                return (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
-
-            render = asyncio.ensure_future(_render_on_worker(_push_progress))
-            try:
-                # Relay progress until the render settles, then flush whatever
-                # arrived in the gap so the last "generating (98%)" is not lost.
-                while not render.done():
-                    getter = asyncio.ensure_future(_progress_q.get())
-                    done, _pending = await asyncio.wait(
-                        {render, getter}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if getter in done:
-                        yield _line(_remote_progress_frame(getter.result(), _target_label))
-                        continue
-                    getter.cancel()
-                while not _progress_q.empty():
-                    yield _line(_remote_progress_frame(_progress_q.get_nowait(),
-                                                       _target_label))
-                audio_tensor, sample_rate = await render
-
-                yield _line({
-                    "type": "start", "sample_rate": sample_rate, "channels": 1,
-                    "format": "pcm16", "total_chunks": 1, "crossfade_ms": 0,
-                    "seed": used_seed,
-                })
-                # No second provenance mark: the worker marked at the tensor
-                # stage before encoding, with the requesting user's preference
-                # forced, and stacking a second AudioSeal payload over the
-                # first degrades detection of both.
-                yield _line({"type": "chunk", "seq": 0, "pcm": _pcm16_b64(audio_tensor)})
-
-                _, meta = await _finalize_generation(
-                    audio_tensor, sample_rate, text=text, history_mode=history_mode,
-                    ref_audio_path=ref_audio_path, language=language,
-                    instruct=instruct, resolved_profile_id=resolved_profile_id,
-                    used_seed=used_seed, start_time=start_time, already_marked=True,
-                )
-                # #1330's dropped-chunk warning has no remote carrier yet: the
-                # gateway hands back audio, not the worker's render metadata.
-                # Reported as a cross-stream gap rather than faked as zero.
-                yield _line({
-                    "type": "done", "id": meta["id"], "audio_path": meta["filename"],
-                    "duration": meta["duration"], "gen_time": meta["gen_time"],
-                    "seed": used_seed, "sample_rate": sample_rate,
-                })
-            except (asyncio.CancelledError, GeneratorExit):
-                # The user hit stop, or the request was abandoned. Cancelling
-                # the render is what tells the worker to release its slot —
-                # otherwise the 4090 keeps rendering audio nobody will hear,
-                # holding what is often its only slot until the lease lapses.
-                render.cancel()
-                raise
-            except ValueError:
-                logger.error("Remote generation request rejected")
-                from core.public_errors import stream_failure
-                yield _line({"type": "error", **stream_failure("invalid_request")})
-            except gpu_gateway.ModelNotDownloaded as e:
-                logger.warning("Remote model missing on %s", _target_label)
-                from core.public_errors import stream_failure
-                yield _line({
-                    "type": "error",
-                    **stream_failure("model_not_downloaded"),
-                    "engine": e.engine,
-                    "repo_ids": e.repo_ids,
-                    "target": e.target,
-                    "target_label": e.target_label,
-                    "downloadable": e.downloadable,
-                })
-            except gpu_gateway.RemoteJobFailed as e:
-                logger.error("Remote generate failed on %s", _target_label)
-                from core.public_errors import stream_failure
-                yield _line({
-                    "type": "error",
-                    **stream_failure("generation_failed"),
-                    "retryable": True,
-                    "target_label": e.worker_label or _target_label,
-                    "hint": e.hint,
-                })
-            except Exception as exc:
-                # Mid-job remote failure is NOT quietly redone here: the client
-                # treats a retryable error as "surface it", so the user decides
-                # whether to spend the same minutes again on this machine. Like
-                # the local streaming path, this in-band frame stands in for the
-                # global 500 handler, so it journals the scrubbed failure and
-                # names a recognized cause instead of the bare generic string
-                # (#1607).
-                logger.error(
-                    "Remote generation failed (class=%s)",
-                    type(exc).__name__,
-                )
-                from core.public_errors import stream_generation_failure
-                from core import error_journal
-
-                error_journal.record(
-                    exc, route="/generate", trace=traceback.format_exc()
-                )
-                yield _line({"type": "error", **stream_generation_failure(exc)})
-            finally:
-                if not render.done():
-                    render.cancel()
-                if cleanup_ref and ref_lease is not None:
-                    ref_lease.finish_request()
-
-        return StreamingResponse(
-            _remote_stream_events(),
-            media_type="application/x-ndjson",
-            headers=_remote_headers,
-        )
-
     if stream:
-        from omnivoice.utils.text import parse_pause_markers
         from services.chunked_tts import split_text_into_chunks
 
-        _segments = parse_pause_markers(text)
-        _has_pause = len(_segments) > 1 or (_segments and _segments[0][1] > 0)
+        _segments, _has_pause, _ = _plan_generate(text, joins, effect_preset)
         _text_chunks = [] if _has_pause else split_text_into_chunks(text, max_chunk_chars)
         # #1330 — see the non-streaming path: chunks the engine rendered to
         # nothing land here so the stream can say the take is missing text
@@ -1863,35 +2487,36 @@ async def generate_speech(
             """One text chunk → (raw engine tensor, preview-DSP tensor, sr).
 
             Runs on the GPU pool. Mirrors ONE iteration of the multi-chunk
-            loop in _run_inference/_run_backend_inference exactly (per-chunk
-            deterministic seed, same generate kwargs), so concatenating the
+            loop in _run_inference/_run_backend_inference exactly (the take's
+            seed, same generate kwargs), so concatenating the
             raw parts afterwards reproduces the non-streaming output. The
             preview copy gets the same effect chain the final file will get,
             so what the user hears mid-stream matches the saved take.
             """
-            import torch
+            from services.tts_backend import seed_engine_call
             try:
-                if used_seed is not None:
-                    torch.manual_seed(used_seed + i)
+                # Same seed for every chunk of the take (#3730).
+                seed_kwargs = seed_engine_call(used_seed, _backend)
                 if _backend is not None:
                     _lang = None if (language and language.lower() == "auto") else language
-                    raw = _backend.generate(
+                    raw = trace_call("synthesis", _backend.generate,
                         chunk_text, duration=None, language=_lang,
                         ref_audio=ref_audio_path, ref_text=ref_text,
                         instruct=instruct, num_step=num_step,
                         guidance_scale=guidance_scale, speed=speed,
                         denoise=denoise, postprocess_output=postprocess_output,
+                        **(emotion_kwargs if getattr(_backend, "supports_emotion", False) else {}),
                         **({
                             key: value for key, value in {
                                 "t_shift": t_shift,
                                 "layer_penalty_factor": layer_penalty_factor,
                                 "position_temperature": position_temperature,
                                 "class_temperature": class_temperature,
-                                "seed": used_seed + i if used_seed is not None else None,
                             }.items() if value is not None
                         } if getattr(
                             _backend, "supports_native_omnivoice_controls", False
                         ) else {}),
+                        **seed_kwargs,
                     )
                     sr = _backend.sample_rate
                     skip = getattr(_backend, "applies_own_mastering", False)
@@ -1904,7 +2529,7 @@ async def generate_speech(
                     # Same cached-reference path as _run_inference: chunk 0 encodes
                     # the reference, chunks 1..N hit the cache instead of re-encoding.
                     from services.tts_backend import generate_with_cached_ref
-                    raw = generate_with_cached_ref(
+                    raw = trace_call("synthesis", generate_with_cached_ref,
                         _model, ref_audio=ref_audio_path, ref_text=ref_text,
                         text=chunk_text, language=language, instruct=instruct,
                         duration=None, num_step=num_step,
@@ -1939,16 +2564,19 @@ async def generate_speech(
                                                      sink=_dropped_sink)
                 skip = (getattr(_backend, "applies_own_mastering", False)
                         if _backend is not None else False)
-                return _apply_effect_chain(audio_out, sr, effect_preset, skip_mastering=skip)
+                return _apply_effect_chain(audio_out, sr, effect_preset, skip_mastering=skip,
+                                           trim_edges=_wants_edge_trim(effect_preset))
             except ValueError:
                 raise
             except Exception as e:
                 _oom_friendly_reraise(e)
 
         async def _stream_events():
+            """Yield progress, marked audio chunks, and final generation metadata."""
             import json
 
             def _line(obj) -> bytes:
+                """Encode one streaming synthesis event as a compact NDJSON line."""
                 return (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
 
             try:
@@ -1968,10 +2596,20 @@ async def generate_speech(
                                     position_temperature=position_temperature,
                                     class_temperature=class_temperature,
                                     dropped_sink=_dropped_sink,
+                                    preset_voice=preset_voice,
+                                    emotion_kwargs=emotion_kwargs,
+                                    joins=joins,
                                 ),
                                 what="TTS generate",
                                 min_vram_gb=_engine_min_vram_gb,
-                                timeout=_generate_timeout_s(text, execution_device=_routing["effective_device"]),
+                                timeout=_generate_timeout_s(
+                                    text,
+                                    engine=_backend,
+                                    execution_device=_routing["effective_device"],
+                                    min_vram_gb=_engine_min_vram_gb,
+                                    hardware_family=_routing_hardware_family,
+                                    vram_gb=_routing_vram_gb,
+                                ),
                                 on_abandon=release,
                             )
                         )
@@ -1988,10 +2626,18 @@ async def generate_speech(
                                     layer_penalty_factor, position_temperature,
                                     class_temperature, used_seed, effect_preset,
                                     max_chunk_chars, crossfade_ms, dropped_sink=_dropped_sink,
+                                    joins=joins,
                                 ),
                                 what="TTS generate",
                                 min_vram_gb=_engine_min_vram_gb,
-                                timeout=_generate_timeout_s(text, execution_device=_routing["effective_device"]),
+                                timeout=_generate_timeout_s(
+                                    text,
+                                    engine=_backend,
+                                    execution_device=_routing["effective_device"],
+                                    min_vram_gb=_engine_min_vram_gb,
+                                    hardware_family=_routing_hardware_family,
+                                    vram_gb=_routing_vram_gb,
+                                ),
                                 on_abandon=release,
                             )
                         )
@@ -2031,7 +2677,14 @@ async def generate_speech(
                                 # Budget scaled to THIS chunk (#1190) — the flat
                                 # 300s here is what made long streamed renders fail
                                 # even after the v0.3.22 scaled budget shipped.
-                                timeout=_generate_timeout_s(chunk_text, execution_device=_routing["effective_device"]),
+                                timeout=_generate_timeout_s(
+                                    chunk_text,
+                                    engine=_backend,
+                                    execution_device=_routing["effective_device"],
+                                    min_vram_gb=_engine_min_vram_gb,
+                                    hardware_family=_routing_hardware_family,
+                                    vram_gb=_routing_vram_gb,
+                                ),
                                 on_abandon=release,
                             )
                         )
@@ -2064,7 +2717,8 @@ async def generate_speech(
                     audio_tensor, sample_rate, text=text, history_mode=history_mode,
                     ref_audio_path=ref_audio_path, language=language,
                     instruct=instruct, resolved_profile_id=resolved_profile_id,
-                    used_seed=used_seed, start_time=start_time,
+                    used_seed=used_seed, start_time=start_time, wav_bits=int(wav_bits),
+                    design_recipe=stored_design_recipe, engine_id=engine_id,
                 )
                 # #1330: before `done`, say what the take is missing. Its own
                 # frame rather than a `done` field so a consumer that only
@@ -2100,13 +2754,29 @@ async def generate_speech(
                 # is compute time, not queue pressure (#1588).
                 logger.error("Streaming generation exceeded its compute budget")
                 from core.public_errors import stream_failure
-                failure = stream_failure("generation_timeout")
+                failure = stream_failure(
+                    "generation_timeout",
+                    device=_routing.get("effective_device"),
+                )
                 failure["retry_after"] = 30
                 yield _line({"type": "error", **failure})
-            except ValueError:
+            except ReferenceTranscriptRequiredError:
+                # A transcript-less clone reached an engine whose runtime
+                # hard-requires one (#4223). The owned remedy is fixed text
+                # from core.failure, so the frame never echoes the exception.
+                logger.error("Streaming generation request lacks a clone transcript")
+                from core.public_errors import stream_failure
+                yield _line({
+                    "type": "error", **stream_failure("reference_transcript_required"),
+                })
+            except ValueError as e:
                 logger.error("Streaming generation request rejected")
                 from core.public_errors import stream_failure
-                yield _line({"type": "error", **stream_failure("invalid_request")})
+                failure = (
+                    _language_rejection_payload(e, language, from_profile=language_from_profile)
+                    if _is_language_rejection(str(e)) else stream_failure("invalid_request")
+                )
+                yield _line({"type": "error", **failure})
             except Exception as exc:
                 # A streaming request answers 200 and carries its failure as an
                 # in-band error frame, so it never reaches the global 500
@@ -2117,11 +2787,13 @@ async def generate_speech(
                 # diagnostic bundle and opaque to the user (#1607). The raw
                 # exception is NOT logged: it can carry a reference-clip path or
                 # a provider secret, and only the journal scrubs before storing.
+                from core.public_errors import exception_origin, stream_generation_failure
+
+                _origin = exception_origin(exc)
                 logger.error(
-                    "Streaming generation failed unexpectedly (class=%s)",
-                    type(exc).__name__,
+                    "Streaming generation failed unexpectedly (class=%s%s)",
+                    type(exc).__name__, f"; {_origin}" if _origin else "",
                 )
-                from core.public_errors import stream_generation_failure
                 from core import error_journal
 
                 error_journal.record(
@@ -2134,15 +2806,17 @@ async def generate_speech(
                 if cleanup_ref and ref_lease is not None:
                     ref_lease.finish_request()
 
-        # Routing notice (#21): known before the stream starts, so it rides the
-        # same headers the classic path uses — and now also carries "your
-        # chosen worker was unavailable, this ran here".
+        from core.stream_keepalive import NDJSON_KEEPALIVE, NO_BUFFER_HEADERS, with_keepalive
+
+        # Routing notice (#21): known before the stream starts.
         _stream_headers = _apply_routing_headers({
             "X-Seed": str(used_seed) if used_seed is not None else "",
-            "Cache-Control": "no-cache",
-        }, _routing_notice, _decision)
+            **NO_BUFFER_HEADERS,
+        }, _routing_notice)
         return StreamingResponse(
-            _stream_events(),
+            # A chunk can render for minutes without a byte; blank lines keep
+            # proxies (Cloudflare 524) from cutting the stream meanwhile.
+            with_keepalive(_stream_events(), NDJSON_KEEPALIVE),
             media_type="application/x-ndjson",
             headers=_stream_headers,
         )
@@ -2153,72 +2827,74 @@ async def generate_speech(
     # so. A warning in a log the user never opens is a record of the bug, not a
     # fix for it.
     _dropped_text: list = []
-    _already_marked = False
     try:
-        if _remote:
-            # One op, one worker, the whole render — including the chunk loop.
-            audio_tensor, sample_rate = await _render_on_worker()
-            _already_marked = True
-        else:
-            # The gateway owns the dispatch on both branches. Locally it still
-            # lands in run_on_gpu_pool_guarded, so the #730 bound + pool reset
-            # that keeps a wedged generate from bricking the backend is
-            # unchanged.
-            if _backend is not None:
-                _local_render = functools.partial(
-                    _run_backend_inference,
-                    _backend, text, language, ref_audio_path, ref_text, instruct,
-                    duration, num_step, guidance_scale, speed, denoise,
-                    postprocess_output, used_seed, effect_preset,
-                    max_chunk_chars, crossfade_ms, t_shift=t_shift,
-                    layer_penalty_factor=layer_penalty_factor,
-                    position_temperature=position_temperature,
-                    class_temperature=class_temperature,
-                    dropped_sink=_dropped_text,
-                )
-            else:
-                _local_render = functools.partial(
-                    _run_inference,
-                    _model, text, language, ref_audio_path, ref_text, instruct, duration,
-                    num_step, guidance_scale, speed, t_shift, denoise,
-                    postprocess_output, layer_penalty_factor, position_temperature,
-                    class_temperature, used_seed, effect_preset,
-                    max_chunk_chars, crossfade_ms, dropped_sink=_dropped_text,
-                )
-            audio_tensor = await _run_with_reference_lease(
-                ref_lease,
-                lambda release: gpu_gateway.run(
-                    _REMOTE_OP,
-                    local=gpu_gateway.LocalCall(
-                        _local_render, what="TTS generate",
-                        timeout=_generate_timeout_s(text, execution_device=_routing["effective_device"]),
-                        min_vram_gb=_engine_min_vram_gb,
-                        on_abandon=release,
-                    ),
-                    decision=_decision,
-                )
+        # The gateway owns the dispatch on both branches. Locally it still
+        # lands in run_on_gpu_pool_guarded, so the #730 bound + pool reset
+        # that keeps a wedged generate from bricking the backend is
+        # unchanged.
+        if _backend is not None:
+            _local_render = functools.partial(
+                _run_backend_inference,
+                _backend, text, language, ref_audio_path, ref_text, instruct,
+                duration, num_step, guidance_scale, speed, denoise,
+                postprocess_output, used_seed, effect_preset,
+                max_chunk_chars, crossfade_ms, t_shift=t_shift,
+                layer_penalty_factor=layer_penalty_factor,
+                position_temperature=position_temperature,
+                class_temperature=class_temperature,
+                dropped_sink=_dropped_text,
+                preset_voice=preset_voice,
+                emotion_kwargs=emotion_kwargs,
+                joins=joins,
             )
-            # Read after generation: engines with lazy model loading report
-            # their real rate only once weights are up.
-            sample_rate = (_backend.sample_rate if _backend is not None
-                           else _model.sampling_rate)
+        else:
+            _local_render = functools.partial(
+                _run_inference,
+                _model, text, language, ref_audio_path, ref_text, instruct, duration,
+                num_step, guidance_scale, speed, t_shift, denoise,
+                postprocess_output, layer_penalty_factor, position_temperature,
+                class_temperature, used_seed, effect_preset,
+                max_chunk_chars, crossfade_ms, dropped_sink=_dropped_text,
+                joins=joins,
+            )
+        audio_tensor = await _run_with_reference_lease(
+            ref_lease,
+                lambda release: gpu_gateway.run(
+                local=gpu_gateway.LocalCall(
+                    _local_render, what="TTS generate",
+                    timeout=_generate_timeout_s(
+                        text,
+                        engine=_backend,
+                        execution_device=_routing["effective_device"],
+                        min_vram_gb=_engine_min_vram_gb,
+                        hardware_family=_routing_hardware_family,
+                        vram_gb=_routing_vram_gb,
+                    ),
+                    min_vram_gb=_engine_min_vram_gb,
+                    on_abandon=release,
+                    ),
+            )
+        )
+        # Read after generation: engines with lazy model loading report
+        # their real rate only once weights are up.
+        sample_rate = (_backend.sample_rate if _backend is not None
+                       else _model.sampling_rate)
         # Watermark → save → history → prune → emit, shared with the streaming
         # path (see _finalize_generation) so both flows produce identical takes.
         audio_tensor, _meta = await _finalize_generation(
             audio_tensor, sample_rate, text=text, history_mode=history_mode,
             ref_audio_path=ref_audio_path, language=language, instruct=instruct,
             resolved_profile_id=resolved_profile_id, used_seed=used_seed,
-            start_time=start_time, already_marked=_already_marked,
+            start_time=start_time, already_marked=False, wav_bits=int(wav_bits), include_wav_bytes=True,
+            design_recipe=stored_design_recipe, engine_id=engine_id,
         )
         audio_id = _meta["id"]
         audio_filename = _meta["filename"]
         audio_dur = _meta["duration"]
         gen_time = _meta["gen_time"]
 
-        buffer = io.BytesIO()
-        _safe_torchaudio_save(buffer, audio_tensor, sample_rate, format="wav")
-        buffer.seek(0)
-        wav_bytes = buffer.read()
+        # Playback, history, and downloads share the exact same encoded take.
+        wav_bytes = _meta.pop("_wav_bytes")
 
         async def _stream_wav():
             chunk_size = 16384
@@ -2245,50 +2921,14 @@ async def generate_speech(
         # Routing notice (#21): cpu_fallback, accelerated-with-caveat, or the
         # machine this render ran on. The WAV body is binary so the header
         # channel is the carrier.
-        _apply_routing_headers(_resp_headers, _routing_notice, _decision)
+        _apply_routing_headers(_resp_headers, _routing_notice)
         return StreamingResponse(
             _stream_wav(),
             media_type="audio/wav",
             headers=_resp_headers,
         )
-    except HTTPException:
+    except (HTTPException, ModelLicenceNotAccepted):
         raise
-    except gpu_gateway.ModelNotDownloaded as e:
-        size_bytes = None
-        try:
-            from api.routers.setup.models import KNOWN_MODELS
-
-            sizes = [m.get("size_gb") for m in KNOWN_MODELS if m.get("repo_id") in e.repo_ids]
-            if sizes and all(size is not None for size in sizes):
-                size_bytes = int(sum(float(size) for size in sizes) * 1024**3)
-        except Exception:
-            pass
-        raise HTTPException(status_code=409, detail={
-            "error": "model_not_downloaded",
-            "message": str(e),
-            "engine": e.engine,
-            "repo_ids": e.repo_ids,
-            "size_bytes": size_bytes,
-            "target": e.target,
-            "target_label": e.target_label,
-            "downloadable": e.downloadable,
-        }) from e
-    except gpu_gateway.RemoteJobFailed as e:
-        # Rule 2 of the fallback policy: a single-shot interactive render that
-        # failed ON the worker is reported, not silently redone here. Minutes
-        # already went somewhere else, the user is watching, and quietly
-        # re-rendering on the slower machine turns a 20-second wait into a
-        # four-minute one with no explanation. The header names the target so
-        # the client can offer "run it on this machine instead" — a resubmit
-        # the user chose, with a wait they were told about.
-        logger.error("Remote generate failed on %s: %s", _target_label, e)
-        raise HTTPException(
-            status_code=503,
-            detail=f"{e} {e.hint or 'Run it on this machine instead, or pick another GPU.'}",
-            headers={"X-OmniVoice-Retryable": "true",
-                     "X-OmniVoice-Routing": "remote_failed",
-                     "Retry-After": "10"},
-        ) from e
     except GpuPoolBusyError as e:
         # Saturation, not failure (#1190): the job never started, so the caller
         # can retry the identical request. Retry-After + the retryable marker
@@ -2314,8 +2954,33 @@ async def generate_speech(
         # as 503 (engine unavailable), not a generic 500.
         logger.error("Engine binary preflight failed: %s", e)
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except ReferenceTranscriptRequiredError as e:
+        # Structured so the app shows its localized remedy by `code` (#4223).
+        logger.error("Validation failed: clone reference has no transcript")
+        from core.failure import REFERENCE_TRANSCRIPT_REQUIRED_MESSAGE
+
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "reference_transcript_required",
+                "message": REFERENCE_TRANSCRIPT_REQUIRED_MESSAGE,
+            },
+        ) from e
     except ValueError as e:
         logger.error("Validation failed: %s", e)
+        if language_from_profile and _is_language_rejection(str(e)):
+            raise _language_rejection_http_error(
+                e, language, from_profile=True) from e
+        # Most ValueErrors here are VoiceStudio's own validation messages and
+        # are exactly what the user should read. A few are raw library text
+        # naming parameters and files the user cannot act on — those get the
+        # owned remedy for their class instead (#1879). Unclassified ones keep
+        # passing through, so this cannot swallow a good message.
+        from core.public_errors import classified_request_detail
+
+        _classified = classified_request_detail(str(e))
+        if _classified:
+            raise HTTPException(status_code=400, detail=_classified) from e
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         tb = traceback.format_exc()
@@ -2344,9 +3009,23 @@ def _safe_output_path(name):
     return candidate
 
 
-def _remove_wav_if_unreferenced(conn, audio_path, exclude_ids=()):
+def _remove_deferred_wavs(paths) -> None:
+    """Delete WAVs queued by ``_remove_wav_if_unreferenced(..., defer=...)``.
+
+    Call this AFTER the ``db_conn()`` block exits (its commit succeeded): a
+    rolled-back delete must never have already unlinked the audio its
+    surviving rows still point at."""
+    for p in paths:
+        with contextlib.suppress(OSError):
+            os.remove(p)
+
+
+def _remove_wav_if_unreferenced(conn, audio_path, exclude_ids=(), defer=None):
     """Delete a history WAV from OUTPUTS_DIR — but only when no *other*
     generation_history row still references the same file.
+
+    With ``defer`` (a list) the path is appended instead of removed, so the
+    caller can unlink after its transaction commits (``_remove_deferred_wavs``).
 
     History WAVs are uniquely owned by their row (lock/save-as-profile COPY
     into VOICES_DIR, exports copy to the user's destination), so this guard is
@@ -2365,6 +3044,9 @@ def _remove_wav_if_unreferenced(conn, audio_path, exclude_ids=()):
     ).fetchone()[0]
     if others:
         return
+    if defer is not None:
+        defer.append(p)
+        return
     with contextlib.suppress(OSError):
         os.remove(p)
 
@@ -2373,6 +3055,14 @@ def _remove_wav_if_unreferenced(conn, audio_path, exclude_ids=()):
 # WAVs). User-tunable via Settings → Storage; 0 = unlimited. The pref key is
 # shared with api/routers/settings.py (the GET/PUT endpoint) — same pattern as
 # perf.torch_compile_disabled, which settings.py and engine_env.py both name.
+def pronunciation_enabled() -> bool:
+    """The pronunciation dictionary is on unless OMNIVOICE_PRONUNCIATION is
+    "0"/"false"/"no"/"off". Env only: a prefs key was once read here too, but
+    no Settings surface ever wrote it."""
+    from services.pronunciation import dictionary_enabled
+    return dictionary_enabled()
+
+
 HISTORY_CAP_PREF_KEY = "generation_history_cap"
 DEFAULT_HISTORY_CAP = 200
 
@@ -2387,14 +3077,16 @@ def _history_cap() -> int:
     return max(0, cap)
 
 
-def _prune_history_over_cap() -> int:
+def _prune_history_over_cap(*, keep_id: str | None = None) -> int:
     """Retention: keep the newest ``_history_cap()`` takes; delete the oldest
     UNstarred rows over the cap plus their WAVs (via the unreferenced guard).
     Starred takes are never pruned — even when they alone exceed the cap.
+    The currently generated take is retained until a later generation.
     Returns the number of rows pruned."""
     cap = _history_cap()
     if cap <= 0:
         return 0  # 0 = unlimited
+    doomed: list[str] = []
     with db_conn() as conn:
         total = conn.execute("SELECT COUNT(*) FROM generation_history").fetchone()[0]
         excess = total - cap
@@ -2402,8 +3094,9 @@ def _prune_history_over_cap() -> int:
             return 0
         victims = conn.execute(
             "SELECT id, audio_path FROM generation_history "
-            "WHERE COALESCE(starred, 0)=0 ORDER BY created_at ASC LIMIT ?",
-            (excess,),
+            "WHERE COALESCE(starred, 0)=0 AND (? IS NULL OR id != ?) "
+            "ORDER BY created_at ASC LIMIT ?",
+            (keep_id, keep_id, excess),
         ).fetchall()
         if not victims:
             return 0
@@ -2412,13 +3105,37 @@ def _prune_history_over_cap() -> int:
             "DELETE FROM generation_history WHERE id=?", [(i,) for i in victim_ids]
         )
         for r in victims:
-            _remove_wav_if_unreferenced(conn, r["audio_path"], exclude_ids=victim_ids)
-        logger.info("history retention: pruned %d takes over the %d cap", len(victims), cap)
-        return len(victims)
+            _remove_wav_if_unreferenced(
+                conn, r["audio_path"], exclude_ids=victim_ids, defer=doomed
+            )
+    # Files go only after the row deletion has committed.
+    _remove_deferred_wavs(doomed)
+    logger.info("history retention: pruned %d takes over the %d cap", len(victims), cap)
+    return len(victims)
 
 
-@router.get("/history")
-def list_history():
+def _history_item(row, text_limit: Optional[int] = None) -> dict:
+    """One history row as served. A take stores its whole script (#3062), so a
+    book-length take would otherwise ride along in every list response and be
+    parsed by the UI on each navigation. With ``text_limit`` the text is cut
+    and ``text_truncated`` set; ``transcript`` is derived from the full text
+    first and blanked (``""`` = transcribe the audio) when it would be cut."""
+    item = dict(row)
+    # What "save as voice" may use as the take's transcript; ""
+    # asks for the take's audio to be transcribed (#3062).
+    item["transcript"] = take_reference_transcript(item.get("text"))
+    if text_limit is not None and len(item.get("text") or "") > text_limit:
+        item["text"] = item["text"][:text_limit]
+        item["text_truncated"] = True
+        if len(item["transcript"]) > text_limit:
+            item["transcript"] = ""
+    return item
+
+
+@router.get("/history", dependencies=[Depends(reject_cross_site_get)])
+def list_history(
+    text_limit: Annotated[Optional[int], Query(ge=1, le=100_000)] = None,
+):
     """The newest 50 generations plus every starred take, newest first, kept to
     rows whose audio still exists on disk.
 
@@ -2445,7 +3162,7 @@ def list_history():
             if r["audio_path"] and (not p or not os.path.exists(p)):
                 stale_ids.append(r["id"])
             else:
-                alive.append(dict(r))
+                alive.append(_history_item(r, text_limit))
         if stale_ids:
             conn.executemany(
                 "DELETE FROM generation_history WHERE id=?",
@@ -2455,11 +3172,23 @@ def list_history():
     return alive
 
 
+@router.get("/history/{history_id}", dependencies=[Depends(reject_cross_site_get)])
+def get_history_item(history_id: str):
+    """One take with its full text (the list may clip it, see ``text_limit``)."""
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM generation_history WHERE id=?", (history_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="That take no longer exists.")
+    return _history_item(row)
+
+
 class _StarBody(BaseModel):
     starred: bool
 
 
-@router.put("/history/{history_id}/starred")
+@router.put("/history/{history_id}/starred", dependencies=[Depends(require_admin)])
 def set_history_starred(history_id: str, body: _StarBody):
     """Star/unstar a take. Starred takes survive the retention cap and always
     appear in GET /history regardless of the recency window."""
@@ -2487,27 +3216,33 @@ def set_history_starred(history_id: str, body: _StarBody):
     event_bus.emit("generation_history", {"action": "starred", "id": history_id})
     return {"id": history_id, "starred": body.starred}
 
-@router.delete("/history")
+@router.delete("/history", dependencies=[Depends(require_admin)])
 def clear_history():
     with db_conn() as conn:
         rows = conn.execute("SELECT audio_path FROM generation_history").fetchall()
-        for r in rows:
-            p = _safe_output_path(r["audio_path"])
-            if p and os.path.exists(p):
-                with contextlib.suppress(OSError):
-                    os.remove(p)
         conn.execute("DELETE FROM generation_history")
+    # Row deletion committed first: a failed commit must not leave rows whose
+    # audio is already gone.
+    for r in rows:
+        p = _safe_output_path(r["audio_path"])
+        if p and os.path.exists(p):
+            with contextlib.suppress(OSError):
+                os.remove(p)
     event_bus.emit("generation_history")
     return {"cleared": True}
 
-@router.delete("/history/{history_id}")
+@router.delete("/history/{history_id}", dependencies=[Depends(require_admin)])
 def delete_single_history(history_id: str):
+    doomed: list[str] = []
     with db_conn() as conn:
         row = conn.execute("SELECT audio_path FROM generation_history WHERE id=?", (history_id,)).fetchone()
         conn.execute("DELETE FROM generation_history WHERE id=?", (history_id,))
         if row:
             # Row first, file second — the WAV goes only if no surviving take
             # still references it (see _remove_wav_if_unreferenced).
-            _remove_wav_if_unreferenced(conn, row["audio_path"], exclude_ids=(history_id,))
+            _remove_wav_if_unreferenced(
+                conn, row["audio_path"], exclude_ids=(history_id,), defer=doomed
+            )
+    _remove_deferred_wavs(doomed)  # after the commit, never before
     event_bus.emit("generation_history", {"action": "deleted", "id": history_id})
     return {"deleted": True}

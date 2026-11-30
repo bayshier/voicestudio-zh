@@ -12,29 +12,40 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import threading
+import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from api.dependencies import require_admin, require_consumer
 from core import prefs
-from core.failure import is_hf_connectivity_error
+from core.failure import is_disk_full_error, is_hf_connectivity_error
+from core.path_security import UnsafePath, contained_child, safe_relative_path
+from services.hf_auth import token_for_endpoint
 from services.hf_revisions import revision_for
+from services.segmented_download import DownloadIntegrityError
+from core.url_safety import UnsafeURLError
+from core.scrub import scrub_text
 from utils import hf_progress
 from utils import download_aggregator
-# Weight-floor scan (MM2-07 / #352) lives in ``models.py`` — the lowest module in
-# the setup import graph — so install-time validation here, the first-run
-# install-state detector (#622), and load-time repair share one set of floors and
-# can't drift apart. ``_MIN_WEIGHT_BYTES``/``_WEIGHT_FLOORS`` re-exported for tests.
-from .models import (  # noqa: F401
+# Weight floors and package files live in ``services/model_catalogue.py`` (via
+# ``models.py``), so install-time validation here, the first-run install-state
+# detector (#622), and load-time repair share one set of floors.
+from services.model_catalogue import _package_files
+
+from .models import (
     KNOWN_MODELS,
     invalidate_cache,
-    snapshot_has_weights,
+    model_key,
+    shares_repo,
+    _snapshot_dirs,
+    snapshot_is_complete,
+    disk_full_message,
     disk_space_error,
-    _MIN_WEIGHT_BYTES,
-    _WEIGHT_FLOORS,
 )
 
 logger = logging.getLogger("omnivoice.setup.download")
@@ -42,6 +53,9 @@ router = APIRouter()
 
 # Cooldown: prevent rapid re-install after a failure. Maps repo_id → last_fail_time.
 _install_cooldowns: dict[str, float] = {}
+# Last classified failure per repo. The SSE stream carries the same detail live;
+# retaining it here keeps recovery useful after navigation or renderer reconnect.
+_install_failures: dict[str, dict] = {}
 _COOLDOWN_SECS = 60.0
 # Evict cooldown entries older than this so the dict can't grow unbounded across
 # a long-lived process (MM2-06). Anything past the cooldown window is dead state.
@@ -54,6 +68,14 @@ def _sweep_cooldowns(now: float) -> None:
     stale = [k for k, t in _install_cooldowns.items() if (now - t) > _COOLDOWN_TTL_SECS]
     for k in stale:
         _install_cooldowns.pop(k, None)
+        _install_failures.pop(k, None)
+    stale_failures = [
+        repo_id
+        for repo_id, failure in _install_failures.items()
+        if (now - float(failure.get("failed_at") or 0)) > _COOLDOWN_TTL_SECS
+    ]
+    for repo_id in stale_failures:
+        _install_failures.pop(repo_id, None)
 
 
 def clear_install_cooldowns() -> None:
@@ -63,11 +85,14 @@ def clear_install_cooldowns() -> None:
     very next action is "retry the failed download on the new mirror", and a
     429 there would dead-end the wizard's switch-and-retry flow."""
     _install_cooldowns.clear()
+    _install_failures.clear()
 
-# Repo_ids the user asked to cancel (FDL-11). Checked between retry attempts.
-# Note: a single in-flight snapshot_download/Xet fetch is not interruptible
-# mid-file in hf_hub 1.7.2 — cancel stops further retries, marks the row
-# cancelled, and clears the cooldown so a cancel isn't rate-limited.
+# Repo_ids the user asked to cancel (FDL-11). The install worker observes the
+# flag at every boundary it controls AND inside the transfer itself: the
+# segmented downloader polls it between chunks, and snapshot_download gets a
+# tqdm class whose update() raises once the flag is set, so an in-flight file
+# stops at its next chunk instead of running to completion. A cancelled
+# install then rolls the cache back (services.hf_cache_rollback).
 _cancelled: set[str] = set()
 
 # One worker per repo. Repeated clicks and feature-level recovery can converge
@@ -77,6 +102,10 @@ _active_installs: set[str] = set()
 _active_installs_lock = threading.Lock()
 _install_tasks: set[asyncio.Task] = set()
 _install_tasks_by_repo: dict[str, asyncio.Task] = {}
+
+from core import activity as _activity  # noqa: E402
+
+_activity.register_probe("model-downloads", lambda: bool(_active_installs or _install_tasks))
 
 
 def _download_max_workers() -> int:
@@ -91,16 +120,17 @@ def _download_max_workers() -> int:
         return 8
 
 
-def _download_endpoint() -> "str | None":
+def _download_endpoint(gated: bool = False) -> "str | None":
     """Optional HF endpoint override, per-call ``endpoint=`` rather than a
     process-wide HF_ENDPOINT mutation. Explicit configuration (FDL-10 mirror
     path: HF_ENDPOINT env / ``hf_endpoint`` pref / Settings) always wins; when
     nothing was chosen, the automatic endpoint selection's cached pick applies
     (services.endpoint_race — probe-based, cached, never probes here). A
     mirror routes through the classic LFS path (no Xet) — documented in
-    docs/downloading-models.md."""
+    docs/downloading-models.md. A gated repository needs the token, so it
+    ignores an automatically picked mirror (only an explicit one applies)."""
     from services import endpoint_race
-    return endpoint_race.effective_endpoint()
+    return endpoint_race.download_endpoint(gated=gated)
 
 
 def apply_xet_env() -> None:
@@ -157,8 +187,8 @@ def _segmented_enabled() -> bool:
     """IDM-style multi-connection accelerator (FDL-09), default **ON**. The app
     forces the legacy-LFS path (HF_HUB_DISABLE_XET=1) for clear progress, but that
     path is single-stream and slow — this restores parallel byte-range speed AND
-    real live progress, and falls back to snapshot_download on any error so it
-    can never compromise a correct install. Default-on so first-run downloads are
+    real live progress. Unsupported transfers can fall back to snapshot_download;
+    integrity and destination-policy refusals stop the install. Default-on so first-run downloads are
     fast out of the box (pairs with an HF token for higher rate limits); set
     OMNIVOICE_SEGMENTED_DOWNLOAD=0 to force the single-stream path."""
     return _truthy(prefs.resolve(
@@ -176,8 +206,77 @@ def _xet_active() -> bool:
     return os.environ.get("HF_HUB_DISABLE_XET", "").strip().lower() not in {"1", "true", "yes", "on"}
 
 
+def _hub_repo_of(key: str) -> str:
+    """Hub repository a catalogue identity downloads from."""
+    model = next((m for m in KNOWN_MODELS if model_key(m) == key), None)
+    return model["repo_id"] if model else key
+
+
 def _repo_cancelled(repo_id: str) -> bool:
     return repo_id in _cancelled
+
+
+def _cancellable_tqdm_class(repo_id: str) -> type:
+    """A tqdm class that aborts the transfer feeding it once ``repo_id`` is
+    cancelled.
+
+    snapshot_download runs each file in a worker thread that nothing outside
+    can interrupt, but every downloaded chunk passes through the progress bar
+    (huggingface_hub routes per-file bars into the tqdm_class instances), so
+    raising from ``update()`` stops each file at its next chunk. The file
+    thread-map bar raises too, which cancels files that have not started. The
+    base keeps the app's progress-emitting subclass when it is installed.
+    """
+    base = hf_progress.tracked_tqdm_class()
+    if base is None:
+        from huggingface_hub.utils import tqdm as base  # type: ignore[no-redef]
+
+    class _CancellableTqdm(base):  # type: ignore[misc,valid-type]
+        def update(self, n=1):
+            if _repo_cancelled(repo_id):
+                raise _InstallCancelled()
+            return super().update(n)
+
+    return _CancellableTqdm
+
+
+def _sleep_unless_cancelled(repo_id: str, seconds: float) -> None:
+    """Retry backoff that a cancel interrupts within a quarter second."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if _repo_cancelled(repo_id):
+            raise _InstallCancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
+
+
+def _create_cache_pointer(blob_path: str, pointer: str) -> None:
+    """Keep the canonical blob while exposing it from the snapshot tree.
+
+    huggingface_hub's ``new_blob=True`` fallback moves the blob into the
+    snapshot when Windows symlinks are unavailable. The next model load then
+    sees a missing blob and downloads the same multi-gigabyte weight again.
+    NTFS hardlinks preserve both cache paths without doubling disk usage; other
+    filesystems fall back to Hugging Face's copy/symlink path.
+    """
+    from huggingface_hub.file_download import _create_symlink
+
+    if os.name == "nt":
+        try:
+            os.link(blob_path, pointer)
+            return
+        except FileExistsError:
+            return
+        except OSError:
+            pass
+    _create_symlink(blob_path, pointer, new_blob=False)
+
+
+# Hub etags name blob files: a git blob SHA-1 or an LFS SHA-256, nothing else.
+_ETAG_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def _segmented_snapshot(repo_id: str, *, endpoint: "str | None", revision: str) -> str:
@@ -185,23 +284,37 @@ def _segmented_snapshot(repo_id: str, *, endpoint: "str | None", revision: str) 
     cache, mirroring hf_hub_download's blob+snapshot+refs layout so the result
     is indistinguishable from snapshot_download (FDL-09) — keeping /models
     install-state, is_cached, and delete working. Feeds real bytes to the
-    aggregator. Raises on any error; the caller falls back to snapshot_download.
+    aggregator. The caller can fall back to snapshot_download for unsupported
+    transfers, but a verified integrity failure must stop the install.
     """
     import asyncio as _asyncio
     from huggingface_hub import HfApi, constants as _C
     from huggingface_hub.file_download import (
-        hf_hub_url, get_hf_file_metadata, repo_folder_name, _create_symlink,
+        hf_hub_url, get_hf_file_metadata, repo_folder_name,
     )
-    from services.segmented_download import segmented_download
+    from services.segmented_download import DownloadCancelled, segmented_download
     from services.token_resolver import resolve as _resolve_token
 
-    token = _resolve_token()
-    api = HfApi(endpoint=endpoint, token=token)
+    # resolve() yields a record, not a string: unwrap it so every consumer
+    # below sees a bearer string or a real None. Mirrors get False, never a token.
+    _record = _resolve_token()
+    _bearer = getattr(_record, "token", None) if _record else None
+    hub_token = token_for_endpoint(endpoint, _bearer)
+    token = hub_token or None
+    api = HfApi(endpoint=endpoint, token=hub_token)
     info = api.repo_info(repo_id, repo_type="model", revision=revision)
     commit = info.sha
     files = [s.rfilename for s in (info.siblings or [])]
-    if commit != revision or not files:
+    if commit != revision or not files or not _COMMIT_RE.fullmatch(str(commit)):
         raise RuntimeError("repo_info returned no commit/siblings")
+    # File names and etags come from the endpoint. Validate every one before
+    # touching the disk; any refusal raises so the caller falls back to
+    # snapshot_download, which applies huggingface_hub's own checks.
+    for rel in files:
+        try:
+            safe_relative_path(rel)
+        except UnsafePath as exc:
+            raise RuntimeError("repo_info listed a file outside the repository") from exc
 
     repo_dir = os.path.join(_C.HF_HUB_CACHE, repo_folder_name(repo_id=repo_id, repo_type="model"))
     blobs_dir = os.path.join(repo_dir, "blobs")
@@ -214,22 +327,31 @@ def _segmented_snapshot(repo_id: str, *, endpoint: "str | None", revision: str) 
         if _repo_cancelled(repo_id):
             raise _InstallCancelled()
         url = hf_hub_url(repo_id, rel, endpoint=endpoint, revision=commit)
-        meta = get_hf_file_metadata(url, token=token)
+        meta = get_hf_file_metadata(url, token=hub_token)
         etag = (meta.etag or "").strip('"')
-        if not etag:
-            raise RuntimeError(f"no etag for {rel}")
-        blob_path = os.path.join(blobs_dir, etag)
-        pointer = os.path.join(snap_dir, rel)
+        if not _ETAG_RE.fullmatch(etag):
+            raise RuntimeError("file metadata returned an invalid etag")
+        try:
+            blob_path = str(contained_child(blobs_dir, etag))
+            pointer = str(contained_child(snap_dir, rel))
+        except UnsafePath as exc:
+            raise RuntimeError("download target is outside the model cache") from exc
         os.makedirs(os.path.dirname(pointer), exist_ok=True)
         if not os.path.exists(blob_path):
-            _asyncio.run(segmented_download(
-                meta.location or url, blob_path,
-                token=token, expected_size=meta.size, expected_etag=etag,
-                on_bytes=lambda d, k=rel: download_aggregator.add_bytes(repo_id, k, d),
-                cancel_check=lambda: _repo_cancelled(repo_id),
-            ))
+            try:
+                _asyncio.run(segmented_download(
+                    meta.location or url, blob_path,
+                    token=token, expected_size=meta.size, expected_etag=etag,
+                    on_bytes=lambda d, k=rel: download_aggregator.add_bytes(repo_id, k, d),
+                    cancel_check=lambda: _repo_cancelled(repo_id),
+                ))
+            except DownloadCancelled as exc:
+                # A user cancel, not an accelerator failure: it must never be
+                # classified as one, or the install falls back to
+                # snapshot_download and downloads the whole model anyway.
+                raise _InstallCancelled() from exc
         if not os.path.lexists(pointer):
-            _create_symlink(blob_path, pointer, new_blob=True)
+            _create_cache_pointer(blob_path, pointer)
 
     # refs/main → commit so scan_cache_dir maps the revision correctly.
     ref_path = os.path.join(refs_dir, "main")
@@ -250,6 +372,27 @@ def _segmented_snapshot(repo_id: str, *, endpoint: "str | None", revision: str) 
             "Downloaded model revision could not be finalized. Retry the install."
         ) from exc
     return snap_dir
+
+
+def _discard_segmented_leftovers(repo_id: str) -> None:
+    """Remove the segmented downloader's partials once it hands over to the plain one.
+
+    ``snapshot_download`` knows nothing of ``<blob>.part`` / ``.part.done`` and
+    never cleans them, so they would linger beside the finished blob.
+    """
+    from huggingface_hub import constants as _C
+    from huggingface_hub.file_download import repo_folder_name
+
+    blobs = os.path.join(_C.HF_HUB_CACHE, repo_folder_name(repo_id=repo_id, repo_type="model"), "blobs")
+    try:
+        names = [n for n in os.listdir(blobs) if n.endswith((".part", ".part.done", ".part.done.tmp"))]
+    except OSError:
+        return
+    for name in names:
+        try:
+            os.remove(os.path.join(blobs, name))
+        except OSError:
+            pass  # best-effort; a leftover beside a finished blob is ignored by the completeness proof
 
 
 # ── SSE Download Stream ───────────────────────────────────────────────────
@@ -279,10 +422,17 @@ def _validate_snapshot_has_weights(repo_id: str, snapshot_path: str) -> None:
     retry loop and the UI's re-download path can deal with it, instead of at
     first synthesis with an opaque transformers error.
 
-    Delegates the weight check to ``models.snapshot_has_weights`` (single source of
-    the floors); only the install-time error message lives here."""
-    if snapshot_has_weights(snapshot_path):
+    Delegates to ``models.snapshot_is_complete`` so configuration-only pipeline
+    repositories use their declared required files instead of a weight floor."""
+    model = next((m for m in KNOWN_MODELS if model_key(m) == repo_id), {"repo_id": repo_id})
+    if snapshot_is_complete(model, snapshot_path):
         return
+    if model.get("config_only"):
+        required = ", ".join(model.get("config_required_files") or ())
+        raise OSError(f"{repo_id}: download is incomplete; required configuration files: {required}")
+    if model.get("required_files"):
+        required = ", ".join(model["required_files"])
+        raise OSError(f"{repo_id}: required model files are missing or incomplete: {required}")
     biggest = 0
     try:
         for root, _dirs, files in os.walk(snapshot_path, followlinks=True):
@@ -297,7 +447,7 @@ def _validate_snapshot_has_weights(repo_id: str, snapshot_path: str) -> None:
         f"{repo_id}: download finished but no model weights were found in the "
         "snapshot (largest file "
         f"{biggest} bytes). The download was likely interrupted — delete the "
-        "model in Model Catalogue → Models and install it again."
+        "model in Model Catalogue and install it again."
     )
 
 
@@ -346,6 +496,65 @@ class InstallModelRequest(BaseModel):
     target: str | None = None
 
 
+@router.get("/models/install/status")
+def model_install_status():
+    """Read local jobs after navigation without starting downloads."""
+
+    now = time.time()
+    _sweep_cooldowns(now)
+    with _active_installs_lock:
+        active = tuple(_active_installs)
+    jobs = []
+    for repo_id in active:
+        aggregate = download_aggregator._get(repo_id)
+        jobs.append(
+            {
+                "repo_id": repo_id,
+                "target": "local",
+                # Reported until the worker has stopped and cleaned up, so the
+                # UI keeps Cancel disabled instead of offering it again.
+                "state": "cancelling" if repo_id in _cancelled else "downloading",
+                **(aggregate.snapshot() if aggregate else {}),
+            }
+        )
+    detailed = set()
+    for repo_id, failure in tuple(_install_failures.items()):
+        failed_at = float(failure.get("failed_at") or 0)
+        if repo_id in active or now - failed_at >= _COOLDOWN_SECS:
+            continue
+        detailed.add(repo_id)
+        cooldown_at = _install_cooldowns.get(repo_id)
+        retry_after = (
+            max(0, int(_COOLDOWN_SECS - (now - cooldown_at) + 0.999))
+            if cooldown_at is not None
+            else 0
+        )
+        jobs.append(
+            {
+                "repo_id": repo_id,
+                "target": "local",
+                "state": "failed",
+                "retry_after_seconds": retry_after,
+                **failure,
+            }
+        )
+    # Preserve status for callers/tests that seed the legacy cooldown map alone.
+    jobs.extend(
+        {
+            "repo_id": repo_id,
+            "target": "local",
+            "state": "failed",
+            "retry_after_seconds": max(
+                0, int(_COOLDOWN_SECS - (now - failed_at) + 0.999)
+            ),
+        }
+        for repo_id, failed_at in tuple(_install_cooldowns.items())
+        if repo_id not in active
+        and repo_id not in detailed
+        and now - failed_at < _COOLDOWN_SECS
+    )
+    return {"jobs": jobs}
+
 
 def _is_retryable_download_error(exc: BaseException) -> bool:
     """Whether a failed download attempt is worth retrying.
@@ -364,7 +573,11 @@ def _is_retryable_download_error(exc: BaseException) -> bool:
     # huggingface_hub is heavy and this module is on the setup import path.
     from huggingface_hub.utils import HfHubHTTPError, LocalEntryNotFoundError
 
-    if isinstance(exc, _InstallCancelled):
+    if isinstance(exc, (_InstallCancelled, DownloadIntegrityError, UnsafeURLError)):
+        return False
+    if is_disk_full_error(exc):
+        # A full volume does not heal between backoff sleeps; five retries only
+        # delay the actionable message (and re-preallocate the whole file).
         return False
     if isinstance(exc, HfHubHTTPError):
         # An auth / not-found / gone answer from the Hub is a settled verdict:
@@ -381,33 +594,66 @@ def _is_retryable_download_error(exc: BaseException) -> bool:
     return is_hf_connectivity_error(str(exc))
 
 
-@router.post("/models/install")
+def _segmented_retry_plan(exc: Exception, attempt: int, max_attempts: int) -> tuple[bool, bool]:
+    """Return ``(disable, retry)`` for a segmented-transfer failure.
+
+    Transient disconnects re-enter the accelerator so its range manifest can
+    resume; falling through immediately would use a separate incomplete file.
+    The penultimate attempt disables and retries, reserving the last attempt
+    for the plain downloader. A terminal or non-transient failure hands over
+    immediately because no useful accelerator retry remains.
+    """
+    if not _is_retryable_download_error(exc) or attempt >= max_attempts:
+        return True, False
+    return attempt >= max_attempts - 1, True
+
+
+def _segmented_retry_log_phrase(disable: bool, retry: bool) -> str:
+    if not disable and retry:
+        return "accelerator retained; the next attempt resumes its range manifest"
+    if disable and retry:
+        return "accelerator exhausted; retrying once more before the plain downloader takes over"
+    return "accelerator disabled; falling back to the plain downloader now"
+
+
+def _is_finished_repair(plan, repo_dir: str, revision: str) -> bool:
+    """True when the install only re-verifies an install that is already whole.
+
+    One finished weight is not proof: an older interrupted install can hold only
+    the small tokenizer. Only a known file list (the pre-flight plan) can prove
+    every file is present and whole; without one the answer is False so the
+    pending marker is written.
+    """
+    from services.hf_revisions import expected_files_from_plan, revision_verified_complete
+
+    return revision_verified_complete(repo_dir, revision, expected_files_from_plan(plan))
+
+
+@router.post("/models/install", dependencies=[Depends(require_consumer)])
 async def install_model(req: InstallModelRequest):
     """Download one HF repo snapshot; progress goes through the shared
     ``/setup/download-stream`` SSE feed."""
-    if req.repo_id not in [m["repo_id"] for m in KNOWN_MODELS]:
+    # ``req.repo_id`` is the catalogue identity; Hub calls use ``hub_repo``.
+    model_spec = next(
+        (model for model in KNOWN_MODELS if model_key(model) == req.repo_id),
+        None,
+    )
+    if model_spec is None:
         raise HTTPException(
             status_code=400,
             detail=(
                 f"Unknown model: {req.repo_id!r}. Known: "
-                + ", ".join(m["repo_id"] for m in KNOWN_MODELS)
+                + ", ".join(model_key(m) for m in KNOWN_MODELS)
             ),
         )
-    target = (req.target or "").strip()
+    hub_repo = model_spec["repo_id"]
+    allow_patterns = list(model_spec.get("allow_patterns") or []) or None
+    target = (req.target or "local").strip() or "local"
     if target != "local":
-        from services import gpu_gateway  # noqa: PLC0415
-        from worker import routing  # noqa: PLC0415
-
-        decision = routing.decide()
-        if target and target != "local" and (
-            not decision.remote or decision.worker_id != target
-        ):
-            raise HTTPException(status_code=409, detail="The selected GPU target changed; try again.")
-        if decision.remote:
-            try:
-                return await gpu_gateway.download(req.repo_id, decision=decision)
-            except gpu_gateway.GatewayError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=400,
+            detail="Remote model installation is unavailable; target must be 'local'.",
+        )
     # Cooldown guard — don't retry if the same model just failed.
     import time as _time_check
     _sweep_cooldowns(_time_check.time())  # bound the dict (MM2-06)
@@ -422,8 +668,35 @@ async def install_model(req: InstallModelRequest):
             ),
         )
     loop = asyncio.get_running_loop()
+    _cache_before = None
+
+    def _rollback_cancelled_install() -> None:
+        """Remove the partial data a cancelled install wrote: transfer files,
+        blobs and snapshot entries that did not exist before it started, and
+        rewritten revision markers. A dependency another install is still
+        writing is left alone."""
+        if _cache_before is None:
+            return
+        from services import hf_cache_rollback
+        with _active_installs_lock:
+            # Another package of the same Hub repo may be installing too:
+            # map every other active install to the Hub repo it writes.
+            writing = {
+                _hub_repo_of(key) for key in _active_installs if key != req.repo_id
+            }
+            busy = {repo for repo in _cache_before.repos if repo in writing}
+        try:
+            hf_cache_rollback.rollback(_cache_before, skip=busy)
+        except Exception:  # noqa: BLE001 — cleanup must not mask the cancel
+            logger.warning("model install %s: cancelled download cleanup failed", req.repo_id)
+        invalidate_cache()
 
     def _do():
+        # Failure handling must work even when imports, token resolution or
+        # revision lookup fail before the heartbeat thread is started.
+        _resolving = threading.Event()
+        _gated = bool(model_spec.get("gated"))
+        _endpoint = None
         token = hf_progress.current_repo_id.set(req.repo_id)
         target_token = hf_progress.current_target.set("local")
         hf_progress.emit({
@@ -439,6 +712,18 @@ async def install_model(req: InstallModelRequest):
                 LocalEntryNotFoundError,
             )
             logger.info("model install starting: %s", req.repo_id)
+            # Record the cache before any byte lands, so a cancel can remove
+            # exactly what this install added and keep what was already there.
+            nonlocal _cache_before
+            try:
+                from huggingface_hub import constants as _hf_constants
+                from services import hf_cache_rollback
+                _cache_before = hf_cache_rollback.capture(
+                    _hf_constants.HF_HUB_CACHE,
+                    [hub_repo, *(d["repo_id"] for d in model_spec.get("dependencies") or ())],
+                )
+            except Exception:  # noqa: BLE001 — install proceeds without rollback data
+                logger.warning("model install %s: cache state could not be recorded", req.repo_id)
             # Apply opt-in Xet tuning knobs (high-perf / HDD) before downloading.
             apply_xet_env()
             # Drive snapshot_download explicitly (FDL-02): pass our progress-
@@ -446,25 +731,28 @@ async def install_model(req: InstallModelRequest):
             # (Xet feeds bytes into whatever tqdm_class is supplied), bound the
             # parallel-files worker count, and honour an optional mirror endpoint.
             dl_kwargs: dict = {
-                "repo_id": req.repo_id,
-                "revision": revision_for(req.repo_id),
+                "repo_id": hub_repo,
+                "revision": revision_for(hub_repo),
                 "max_workers": _download_max_workers(),
             }
-            _tqdm_cls = hf_progress.tracked_tqdm_class()
-            if _tqdm_cls is not None:
-                dl_kwargs["tqdm_class"] = _tqdm_cls
-            _endpoint = _download_endpoint()
+            from services.token_resolver import resolve as resolve_token
+            resolved_token = resolve_token()
+            _bearer = resolved_token.token if resolved_token else None
+            if allow_patterns:
+                dl_kwargs["allow_patterns"] = allow_patterns
+            dl_kwargs["tqdm_class"] = _cancellable_tqdm_class(req.repo_id)
+            _endpoint = _download_endpoint(gated=_gated)
             if _endpoint:
                 dl_kwargs["endpoint"] = _endpoint
+            # The token goes to Hugging Face only, never to a mirror.
+            _hub_token = token_for_endpoint(_endpoint, _bearer)
+            if _hub_token is not None:
+                dl_kwargs["token"] = _hub_token
             if sys.platform == "win32":
                 dl_kwargs["local_dir_use_symlinks"] = False
 
             # Emit a 'resolving' heartbeat every 2s while snapshot_download
             # resolves repo metadata (before any tqdm bars appear).
-            import threading
-            import time as _t
-            _resolving = threading.Event()
-
             def _heartbeat():
                 _step = 0
                 while not _resolving.is_set():
@@ -489,14 +777,38 @@ async def install_model(req: InstallModelRequest):
             # the overall aggregator so its bar/ETA are correct from the first
             # event. Degrades gracefully (totals=None) on older/gated repos.
             _preflight_kwargs = {
-                "repo_id": req.repo_id,
+                "repo_id": hub_repo,
                 "revision": dl_kwargs["revision"],
                 "dry_run": True,
             }
+            if allow_patterns:
+                _preflight_kwargs["allow_patterns"] = allow_patterns
             if _endpoint:
                 _preflight_kwargs["endpoint"] = _endpoint
+            if _hub_token is not None:
+                _preflight_kwargs["token"] = _hub_token
+            _summary = None
+            _main_plan = None  # file list of this repo's revision; None = preflight failed
+            _dependency_plans: dict = {}
             try:
-                _plan = snapshot_download(**_preflight_kwargs)  # nosec B615 -- immutable revision_for pin
+                _main_plan = list(snapshot_download(**_preflight_kwargs))  # nosec B615 -- immutable revision_for pin
+                _plan = list(_main_plan)
+                for dependency in model_spec.get("dependencies") or ():
+                    if req.repo_id in _cancelled:
+                        raise _InstallCancelled()
+                    dependency_plan_kwargs = {
+                        **_preflight_kwargs,
+                        "repo_id": dependency["repo_id"],
+                        "revision": revision_for(dependency["repo_id"]),
+                    }
+                    dependency_plan_kwargs.pop("allow_patterns", None)
+                    if dependency.get("allow_patterns"):
+                        dependency_plan_kwargs["allow_patterns"] = dependency["allow_patterns"]
+                    _dependency_plans[dependency["repo_id"]] = list(
+                        snapshot_download(**dependency_plan_kwargs))  # nosec B615 -- immutable revision_for pin
+                    _plan.extend(_dependency_plans[dependency["repo_id"]])
+                if req.repo_id in _cancelled:
+                    raise _InstallCancelled()
                 _summary = compute_plan(_plan)
                 # Disk-space guard (before a single byte flows): the preflight
                 # gives an exact "to download" size, so reject an install that
@@ -514,9 +826,16 @@ async def install_model(req: InstallModelRequest):
                         "phase": "install_error",
                         "error": _disk_err,
                     })
+                    _install_failures[req.repo_id] = {
+                        "failed_at": time.time(),
+                        "error": _disk_err,
+                        "docs_topic": "DISK_SPACE_LOW",
+                    }
                     # A disk-full is not a transient network failure — don't set
                     # a cooldown (freeing space, not waiting, is the fix). The
                     # outer finally still cleans up the aggregator + context.
+                    from core import diagnostic_reports
+                    diagnostic_reports.capture_failure("download", error_code="DISK_FULL")
                     return
                 download_aggregator.start(
                     req.repo_id,
@@ -530,6 +849,8 @@ async def install_model(req: InstallModelRequest):
                     "phase": "install_plan",
                     **_summary,
                 })
+            except _InstallCancelled:
+                raise
             except Exception as _pf_err:
                 # No preflight (older/gated repo, mirror without dry-run, etc.):
                 # fall back to today's fill-in-as-files-appear behaviour.
@@ -546,8 +867,22 @@ async def install_model(req: InstallModelRequest):
                     "n_cached": None,
                 })
 
+            from huggingface_hub.constants import HF_HUB_CACHE as _pending_cache
+            from services.hf_revisions import (
+                expected_files_from_plan, mark_install_pending, settle_install_pending,
+            )
+            # Until the download returns with every file, a snapshot that holds
+            # only some weights (a finished tokenizer, the main weight still in
+            # flight or cut off) must not read as installed. A cancel removes
+            # the marker with the rest of the rollback; a failure keeps it.
+            _pending_repo_dir = os.path.join(
+                _pending_cache, "models--" + hub_repo.replace("/", "--"))
+            if not _is_finished_repair(_main_plan, _pending_repo_dir, dl_kwargs["revision"]):
+                # A repair of a finished install keeps it usable if it fails.
+                mark_install_pending(hub_repo, dl_kwargs["revision"], _pending_cache)
             _max_attempts = 5
             _attempt = 0
+            _segmented_disabled = False
             while True:
                 if req.repo_id in _cancelled:
                     raise _InstallCancelled()
@@ -555,33 +890,97 @@ async def install_model(req: InstallModelRequest):
                 try:
                     # Segmented accelerator (FDL-09, default ON): parallel
                     # byte-range fetch with real live progress, for the
-                    # legacy-LFS path. Any failure falls through to
-                    # snapshot_download — the accelerator can never compromise a
-                    # correct install.
+                    # legacy-LFS path. A failure that is not transient network
+                    # trouble falls through to snapshot_download, and so does the
+                    # install's last attempt — the accelerator can never
+                    # compromise a correct install (see _segmented_retry_plan).
                     _snapshot_path = None
-                    if _attempt == 1 and _segmented_enabled() and not _xet_active():
+                    if (
+                        not _segmented_disabled
+                        and not allow_patterns
+                        # Whole-repo entries only: its progress and cancel keys
+                        # are the Hub repo id.
+                        and req.repo_id == hub_repo
+                        and _segmented_enabled()
+                        and not _xet_active()
+                    ):
                         try:
                             _snapshot_path = _segmented_snapshot(
                                 req.repo_id,
                                 endpoint=_endpoint,
                                 revision=dl_kwargs["revision"],
                             )
-                        except _InstallCancelled:
+                        except (_InstallCancelled, DownloadIntegrityError, UnsafeURLError):
                             raise
                         except Exception as _seg_err:
-                            logger.info(
-                                "segmented download for %s failed (%s); falling back to snapshot_download",
-                                req.repo_id, _seg_err,
+                            if req.repo_id in _cancelled:
+                                raise _InstallCancelled() from _seg_err
+                            if is_disk_full_error(_seg_err):
+                                raise  # the plain path would hit the same wall
+                            _disable, _retry = _segmented_retry_plan(
+                                _seg_err, _attempt, _max_attempts,
                             )
+                            _segmented_disabled = _segmented_disabled or _disable
+                            logger.info(
+                                "segmented download for %s failed (%s); %s",
+                                req.repo_id, _seg_err,
+                                _segmented_retry_log_phrase(_disable, _retry),
+                            )
+                            if _retry:
+                                raise
                             _snapshot_path = None
+                            _discard_segmented_leftovers(hub_repo)
                     if _snapshot_path is None:
                         _snapshot_path = snapshot_download(**dl_kwargs)  # nosec B615 -- immutable revision_for pin
+                    # snapshot_download can return an existing incomplete snapshot
+                    # (e.g. after a metadata timeout), so verify before clearing.
+                    if settle_install_pending(
+                        hub_repo, dl_kwargs["revision"], _pending_cache,
+                        expected_files=expected_files_from_plan(_main_plan),
+                        fetch_kwargs=dl_kwargs, model=model_spec,
+                    ) == "incomplete":
+                        raise OSError(f"{req.repo_id}: download returned an incomplete snapshot")
                     _validate_snapshot_has_weights(req.repo_id, _snapshot_path)
                     from huggingface_hub.constants import HF_HUB_CACHE
                     from services.hf_revisions import remember_revision
-                    remember_revision(req.repo_id, dl_kwargs["revision"], HF_HUB_CACHE)
+                    remember_revision(hub_repo, dl_kwargs["revision"], HF_HUB_CACHE)
+                    # A pipeline config is not a runnable installation by itself.
+                    # Download its reviewed dependencies only inside this explicit
+                    # install action, retaining the parent cancellation/retry flow.
+                    for dependency in model_spec.get("dependencies") or ():
+                        if req.repo_id in _cancelled:
+                            raise _InstallCancelled()
+                        dependency_id = dependency["repo_id"]
+                        dependency_kwargs = {
+                            **dl_kwargs,
+                            "repo_id": dependency_id,
+                            "revision": revision_for(dependency_id),
+                        }
+                        dependency_kwargs.pop("allow_patterns", None)
+                        if dependency.get("allow_patterns"):
+                            dependency_kwargs["allow_patterns"] = dependency["allow_patterns"]
+                        mark_install_pending(dependency_id, dependency_kwargs["revision"], _pending_cache)
+                        dependency_path = snapshot_download(**dependency_kwargs)  # nosec B615 -- immutable revision_for pin
+                        if settle_install_pending(
+                            dependency_id, dependency_kwargs["revision"], _pending_cache,
+                            expected_files=expected_files_from_plan(_dependency_plans.get(dependency_id)),
+                            fetch_kwargs=dependency_kwargs, model=dependency,
+                        ) == "incomplete":
+                            raise OSError(f"{dependency_id}: download returned an incomplete snapshot")
+                        if not snapshot_is_complete(dependency, dependency_path):
+                            raise OSError(f"{dependency_id}: required model files are missing or incomplete")
+                        remember_revision(dependency_id, dependency_kwargs["revision"], HF_HUB_CACHE)
+                    if req.repo_id in _cancelled:
+                        raise _InstallCancelled()
                     break
+                except _InstallCancelled:
+                    raise
                 except Exception as net_err:
+                    # Whatever an aborted transfer surfaces as (a wrapped
+                    # exception, an Xet error from the progress callback), a
+                    # failure after the user cancelled is that cancel.
+                    if req.repo_id in _cancelled:
+                        raise _InstallCancelled() from net_err
                     # #1224: a truncated body ("peer closed connection without
                     # sending complete message body") arrives as
                     # httpx.RemoteProtocolError, which inherits from Exception
@@ -611,11 +1010,16 @@ async def install_model(req: InstallModelRequest):
                     # user endpoints are never switched.
                     from services import endpoint_race
                     if endpoint_race.reselect_after_failure(req.repo_id, str(net_err)):
-                        _endpoint = _download_endpoint()
+                        _endpoint = _download_endpoint(gated=_gated)
                         if _endpoint:
                             dl_kwargs["endpoint"] = _endpoint
                         else:
                             dl_kwargs.pop("endpoint", None)
+                        _hub_token = token_for_endpoint(_endpoint, _bearer)
+                        if _hub_token is None:
+                            dl_kwargs.pop("token", None)
+                        else:
+                            dl_kwargs["token"] = _hub_token
                         logger.info(
                             "model install %s: endpoint failover — retrying on %s",
                             req.repo_id, _endpoint or "https://huggingface.co",
@@ -628,7 +1032,7 @@ async def install_model(req: InstallModelRequest):
                         "attempt": _attempt,
                         "error": str(net_err),
                     })
-                    _t.sleep(_backoff)
+                    _sleep_unless_cancelled(req.repo_id, _backoff)
             # Stop heartbeat once download completes
             _resolving.set()
             # Flush the overall bar to 100% with the true byte total (FDL-06):
@@ -643,12 +1047,29 @@ async def install_model(req: InstallModelRequest):
                 "phase": "install_done",
             })
             _install_cooldowns.pop(req.repo_id, None)  # success clears any cooldown (MM2-06)
+            _install_failures.pop(req.repo_id, None)
             invalidate_cache()
+            # A saved performance pack owns the desired engine/model policy.
+            # Reconcile after every successful local install so the new model
+            # becomes usable without a restart or a second manual selection.
+            try:
+                from services.performance_profiles import reconcile_active_profile
+
+                activated = reconcile_active_profile()
+                if activated:
+                    logger.info("model install activated performance profile: %s", activated)
+            except Exception:
+                # The model is fully installed even if optional preference
+                # reconciliation fails; readiness refresh and manual selection
+                # remain available instead of misreporting the download.
+                logger.exception("performance profile reconciliation failed after model install")
         except _InstallCancelled:
             _resolving.set()
             logger.info("model install cancelled: %s", req.repo_id)
             # A cancel is user intent, not a failure — don't set a cooldown.
             _install_cooldowns.pop(req.repo_id, None)
+            _install_failures.pop(req.repo_id, None)
+            _rollback_cancelled_install()
             hf_progress.emit({
                 "repo_id": req.repo_id,
                 "filename": req.repo_id,
@@ -656,10 +1077,13 @@ async def install_model(req: InstallModelRequest):
                 "phase": "install_cancelled",
             })
         except Exception as e:
+            from core import diagnostic_reports
+            diagnostic_reports.capture_failure("download", error=e)
             _resolving.set()
             logger.info("model install failed for %s: %s", req.repo_id, e)
             import time as _time_fail
-            _install_cooldowns[req.repo_id] = _time_fail.time()
+            _failed_at = _time_fail.time()
+            _install_cooldowns[req.repo_id] = _failed_at
             # #874: when the install failed because the configured HF mirror is
             # unreachable, name the mirror + the setting instead of leaking the
             # raw connectivity error. #959: likewise for the SOCKS-proxy class
@@ -668,15 +1092,64 @@ async def install_model(req: InstallModelRequest):
             # class so the wizard can react structurally (HF_MIRROR_UNREACHABLE
             # raises the inline mirror picker) without string-matching.
             from core.failure import append_hint, classify
+            _error = append_hint(str(e))
+            _docs_topic = classify(str(e))
+            if is_disk_full_error(e):
+                _error = disk_full_message()
+                _docs_topic = "DISK_SPACE_LOW"
+            # Gated catalogue entries own their recovery topic. Hugging Face
+            # uses several exception wordings for the same access verdict, so
+            # the UI must not depend on parsing an English 401/403 message.
+            _catalogue_topic = str(model_spec.get("failure_topic") or "")
+            if _catalogue_topic and _docs_topic in {
+                "",
+                "HF_AUTH_FAILED",
+                "PYANNOTE_LICENSE_REQUIRED",
+            }:
+                _docs_topic = _catalogue_topic
+            # A mirror the user chose never receives the token, so no token or
+            # accepted terms can make a gated install succeed there. Say so
+            # instead of sending the user to the token settings.
+            from services.endpoint_race import explicit_mirror
+            if (
+                _gated
+                and _endpoint
+                and _endpoint == explicit_mirror()
+                and _docs_topic in {
+                    "",
+                    "HF_AUTH_FAILED",
+                    "PYANNOTE_LICENSE_REQUIRED",
+                    "POCKETTTS_GATED_WEIGHTS",
+                }
+            ):
+                from core.failure import public_hint_for_topic
+                _docs_topic = "HF_MIRROR_GATED"
+                _error = f"{e} — {public_hint_for_topic(_docs_topic)}"
+            # Waiting cannot fix an access/token verdict. Let the user accept
+            # the terms or update the token and retry immediately.
+            if _docs_topic in {
+                "HF_AUTH_FAILED",
+                "HF_MIRROR_GATED",
+                "PYANNOTE_LICENSE_REQUIRED",
+                "POCKETTTS_GATED_WEIGHTS",
+                "DISK_SPACE_LOW",  # freeing space, not waiting, is the fix
+            }:
+                _install_cooldowns.pop(req.repo_id, None)
+            _install_failures[req.repo_id] = {
+                "failed_at": _failed_at,
+                "error": _error,
+                "docs_topic": _docs_topic,
+            }
             hf_progress.emit({
                 "repo_id": req.repo_id,
                 "filename": req.repo_id,
                 "downloaded": 0, "total": 0, "pct": 0.0,
                 "phase": "install_error",
-                "error": append_hint(str(e)),
-                "docs_topic": classify(str(e)),
+                "error": _error,
+                "docs_topic": _docs_topic,
             })
         finally:
+            _resolving.set()
             _cancelled.discard(req.repo_id)
             download_aggregator.finish(req.repo_id, target=target or "local")
             hf_progress.current_repo_id.reset(token)
@@ -691,8 +1164,12 @@ async def install_model(req: InstallModelRequest):
         # Admission and task publication are one atomic generation boundary:
         # cancellation can never observe an admitted install without its task.
         _cancelled.discard(req.repo_id)
+        _install_failures.pop(req.repo_id, None)
         try:
-            task = loop.create_task(asyncio.to_thread(_do))
+            from core import diagnostic_reports
+            # Bind before scheduling: a delayed worker must not borrow a
+            # replacement grant when its already-owned install fails.
+            task = loop.create_task(asyncio.to_thread(diagnostic_reports.bind_callable(_do)))
             _install_tasks.add(task)
             _install_tasks_by_repo[req.repo_id] = task
         except Exception:
@@ -711,8 +1188,6 @@ async def install_model(req: InstallModelRequest):
 
 async def cancel_install_and_wait(repo_id: str) -> None:
     """Request cancellation and retain authority until its thread exits."""
-    from worker.async_utils import drain_task  # noqa: PLC0415
-
     with _active_installs_lock:
         _cancelled.add(repo_id)
         _install_cooldowns.pop(repo_id, None)
@@ -723,7 +1198,18 @@ async def cancel_install_and_wait(repo_id: str) -> None:
         # asyncio.to_thread cannot stop snapshot_download mid-file. Cancelling
         # its wrapper would only detach the thread, so wait until the blocking
         # call observes the flag or naturally returns.
-        await drain_task(task)
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if task.done():
+            try:
+                task.result()
+            except BaseException:
+                pass
     finally:
         with _active_installs_lock:
             current = _install_tasks_by_repo.get(repo_id)
@@ -731,25 +1217,38 @@ async def cancel_install_and_wait(repo_id: str) -> None:
                 _cancelled.discard(repo_id)
 
 
-@router.post("/models/install/cancel")
+@router.post("/models/install/cancel", dependencies=[Depends(require_consumer)])
 async def cancel_install(req: InstallModelRequest):
     """Request cancellation of an in-flight install (FDL-11).
 
-    Best-effort: stops further retry attempts and marks the row cancelled. A
-    single in-flight snapshot_download/Xet fetch isn't interruptible mid-file
-    in hf_hub 1.7.2, so an already-streaming file finishes; the cancel takes
-    effect at the next retry boundary. Clears the cooldown so the user can
-    immediately restart."""
+    Returns at once; the worker stops the transfer at its next chunk (or the
+    next boundary before any byte flows), removes the partial data it wrote
+    and reports ``install_cancelled``. ``/models/install/status`` shows the
+    job as ``cancelling`` until then. Clears the cooldown so the user can
+    restart immediately."""
+    target = (req.target or "local").strip() or "local"
+    if target != "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Remote model installation is unavailable; target must be 'local'.",
+        )
     _cancelled.add(req.repo_id)
     _install_cooldowns.pop(req.repo_id, None)
+    _install_failures.pop(req.repo_id, None)
     return {"cancelling": req.repo_id}
 
 
 # ── Delete ─────────────────────────────────────────────────────────────────
 
-@router.delete("/models/{repo_id:path}")
+@router.delete("/models/{repo_id:path}", dependencies=[Depends(require_admin)])
 def delete_model(repo_id: str):
-    """Remove every cached revision of a repo from the HF cache."""
+    """Remove an installed model from the HF cache.
+
+    A whole-repo entry removes every cached revision of its repo. An entry that
+    shares its Hub repository with other catalogue entries removes only the
+    files it selected, so uninstalling one package never deletes another's.
+    """
+    model = next((m for m in KNOWN_MODELS if model_key(m) == repo_id), None)
     hf_progress.emit({
         "repo_id": repo_id,
         "filename": repo_id,
@@ -757,35 +1256,47 @@ def delete_model(repo_id: str):
         "phase": "delete_start",
     })
     try:
-        from huggingface_hub import scan_cache_dir
-        info = scan_cache_dir()
-        commits = [
-            rev.commit_hash
-            for entry in info.repos if entry.repo_id == repo_id
-            for rev in entry.revisions
-        ]
-        if not commits:
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    f"Model {repo_id!r} isn't installed. Nothing to delete — "
-                    "run POST /models/install first if you want a fresh download."
-                ),
-            )
-        strategy = info.delete_revisions(*commits)
-        strategy.execute()
+        if model is not None and shares_repo(model):
+            freed = delete_package_files(model)
+            if freed is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Model {repo_id!r} isn't installed. Nothing to delete — "
+                        "run POST /models/install first if you want a fresh download."
+                    ),
+                )
+        else:
+            from huggingface_hub import scan_cache_dir
+            info = scan_cache_dir()
+            commits = [
+                rev.commit_hash
+                for entry in info.repos if entry.repo_id == repo_id
+                for rev in entry.revisions
+            ]
+            if not commits:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Model {repo_id!r} isn't installed. Nothing to delete — "
+                        "run POST /models/install first if you want a fresh download."
+                    ),
+                )
+            strategy = info.delete_revisions(*commits)
+            strategy.execute()
+            freed = strategy.expected_freed_size
         hf_progress.emit({
             "repo_id": repo_id,
             "filename": repo_id,
             "downloaded": 0, "total": 0, "pct": 1.0,
             "phase": "delete_done",
-            "freed_bytes": strategy.expected_freed_size,
+            "freed_bytes": freed,
         })
         invalidate_cache()
         return {
             "deleted": True,
             "repo_id": repo_id,
-            "freed_bytes": strategy.expected_freed_size,
+            "freed_bytes": freed,
         }
     except HTTPException:
         raise
@@ -793,7 +1304,62 @@ def delete_model(repo_id: str):
         raise HTTPException(
             status_code=500,
             detail=(
-                f"Could not delete {repo_id}: {e}. "
+                f"Could not delete {repo_id}: {scrub_text(str(e))}. "
                 "Close any process using the model (e.g. the app's main dub job) and retry."
             ),
         )
+
+
+def delete_package_files(model: dict) -> "int | None":
+    """Delete one package's files from a Hub repo other entries share.
+
+    Removes every snapshot file the entry's ``allow_patterns`` select, unless a
+    sibling entry also selects it, then each blob no remaining snapshot file
+    points to. Returns the bytes freed, or None when nothing was installed.
+    """
+    siblings = [
+        other for other in KNOWN_MODELS
+        if other is not model and other.get("repo_id") == model["repo_id"]
+    ]
+    removed_any = False
+    freed = 0
+    for snapshot in _snapshot_dirs(model["repo_id"]):
+        repo_dir = os.path.dirname(os.path.dirname(snapshot))
+        shared = {path for other in siblings for path in _package_files(other, snapshot)}
+        for path in _package_files(model, snapshot):
+            if path in shared:
+                continue
+            target = os.path.realpath(path) if os.path.islink(path) else None
+            try:
+                if target is None:
+                    freed += os.path.getsize(path)
+                os.remove(path)
+                removed_any = True
+            except FileNotFoundError:
+                continue
+            if target and os.path.isfile(target) and not _blob_referenced(repo_dir, target):
+                freed += os.path.getsize(target)
+                os.remove(target)
+        _prune_empty_dirs(snapshot)
+    return freed if removed_any else None
+
+
+def _blob_referenced(repo_dir: str, blob: str) -> bool:
+    """True when any snapshot file of this repo still resolves to ``blob``."""
+    for root, _dirs, files in os.walk(os.path.join(repo_dir, "snapshots")):
+        for name in files:
+            path = os.path.join(root, name)
+            if os.path.islink(path) and os.path.realpath(path) == blob:
+                return True
+    return False
+
+
+def _prune_empty_dirs(snapshot: str) -> None:
+    for root, _dirs, _files in os.walk(snapshot, topdown=False):
+        if root != snapshot and not os.listdir(root):
+            try:
+                os.rmdir(root)
+            except OSError:
+                # Best-effort tidy-up: a dir that gained a file (a sibling
+                # package's concurrent download) or is locked stays in place.
+                continue

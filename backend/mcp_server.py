@@ -6,9 +6,9 @@ Run standalone:
     python -m backend.mcp_server --sse    # SSE transport (remote agents)
 
 Tools exposed:
-    generate_speech   — text → WAV audio (voice clone or design)
-    clone_voice       — base64 reference audio → new voice profile
-    transcribe        — base64 audio → text
+    generate_speech   — text → WAV or Ogg/Opus audio (voice clone or design)
+    clone_voice       — reference audio (base64, or a file path) → new voice profile
+    transcribe        — audio (base64, or a file path) → text
     list_voices       — enumerate saved voice profiles
     list_languages    — available TTS languages
     list_personalities — voice personality presets
@@ -17,6 +17,18 @@ Tools exposed:
 Resources exposed:
     voice://{profile_id}  — voice profile metadata
     history://recent      — last 20 generated audio items
+
+Output mode (OMNIVOICE_MCP_OUTPUT_MODE):
+    resources — generate_speech returns the WAV as base64 inline (the original
+                contract; default)
+    files     — it returns a URL to the requested format (and, with a base
+                path, a file written there); no audio enters agent context
+    both      — both of the above
+
+File inputs (OMNIVOICE_MCP_BASE_PATH):
+    One directory that agents may read audio from (transcribe / clone_voice
+    `*_path` arguments) and receive files in (files mode). It is the security
+    boundary: with no base path configured, path-shaped inputs are refused.
 """
 from __future__ import annotations
 
@@ -24,7 +36,10 @@ import argparse
 import base64
 import json
 import logging
+import math
 import os
+import re
+import stat
 import sys
 
 logger = logging.getLogger("omnivoice.mcp")
@@ -69,6 +84,511 @@ def _sniff_audio_ext(raw: bytes) -> str:
     return ".wav"
 
 
+# ── Backend errors ───────────────────────────────────────────────────────
+# A failed backend call usually explains itself in the response body (a
+# licence to accept, a model to download, a duplicate name). httpx's own
+# raise_for_status() message keeps only the status line and URL — and the
+# in-process transport's URL has no port — so agents were told "403 Forbidden
+# for url http://127.0.0.1/transcribe" instead of what to do about it.
+
+
+# Error text goes to an LLM agent, which may be a hosted model: strip secrets
+# and home paths the backend echoed, and cap a proxy's HTML error page.
+_ERROR_DETAIL_MAX_CHARS = 1000
+
+
+def _scrubbed(value):
+    """``value`` with every string in it, keys included, passed through ``scrub_text``.
+
+    Structured values must be scrubbed *before* JSON encoding: ``json.dumps``
+    doubles each backslash, and a Windows home path written as
+    ``C:\\\\Users\\\\alice`` no longer matches the scrubber's patterns."""
+    from core.scrub import scrub_text
+
+    if isinstance(value, str):
+        return scrub_text(value)
+    if isinstance(value, list):
+        return [_scrubbed(item) for item in value]
+    if isinstance(value, dict):
+        return {_scrubbed(key): _scrubbed(item) for key, item in value.items()}
+    return value
+
+
+def _public_error_text(text: object) -> str:
+    """``text`` with credentials and home paths redacted, length-capped.
+
+    A JSON body (a plain-text fallback that is really JSON) is scrubbed value
+    by value and re-encoded, for the same backslash reason as ``_scrubbed``."""
+    from core.scrub import scrub_text
+
+    text = str(text)
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        text = json.dumps(_scrubbed(parsed))
+    cleaned = scrub_text(text).strip()
+    if len(cleaned) > _ERROR_DETAIL_MAX_CHARS:
+        cleaned = cleaned[:_ERROR_DETAIL_MAX_CHARS].rstrip() + "…"
+    return cleaned
+
+
+def _backend_error_detail(response) -> "str | None":
+    """The backend's own explanation of a failed response, or None.
+
+    FastAPI errors carry ``detail`` as a string, a structured object (typed
+    errors such as ``model_licence_required`` put the readable text in
+    ``message``) or a list of validation errors (each with a ``msg``). Only a
+    non-empty string counts as readable text; any other shape is rendered as
+    JSON rather than a Python repr. The value came from ``response.json()``,
+    so ``json.dumps`` always accepts it."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not detail:
+        return None
+    if isinstance(detail, str):
+        text = detail
+    elif isinstance(detail, list):
+        text = "; ".join(_readable(item, "msg") for item in detail)
+    else:
+        text = _readable(detail, "message")
+    return _public_error_text(text) or None
+
+
+def _readable(value, text_key: str) -> str:
+    """``value[text_key]`` when it is a non-empty string, else ``value`` as JSON."""
+    text = value.get(text_key) if isinstance(value, dict) else value
+    if isinstance(text, str) and text:
+        return text
+    return json.dumps(_scrubbed(value))
+
+
+def _raise_for_backend_status(response) -> None:
+    """``response.raise_for_status()``, keeping the backend's explanation.
+
+    Raises the same ``httpx.HTTPStatusError`` (with ``.response`` intact) so
+    callers that already catch it keep working; only the message changes.
+    Anything but a 2xx is still refused: the clients do not follow redirects,
+    so a 3xx (a proxy bouncing to HTTPS or a login page) is a failed request,
+    not an empty success."""
+    if response.is_success:
+        return
+    import httpx
+    detail = _backend_error_detail(response) if response.is_error else None
+    if not detail:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            # Legacy query authentication remains a URL channel. Never let a
+            # proxy/redirect error copy that credential into an agent result.
+            # Build the status text without request queries or Location, so
+            # even short or encoded keys never depend on scrubber heuristics.
+            from http import HTTPStatus
+            try:
+                phrase = HTTPStatus(response.status_code).phrase
+            except ValueError:
+                phrase = ""
+            raise httpx.HTTPStatusError(
+                _public_error_text(
+                    f"VoiceStudio returned HTTP {response.status_code} {phrase} for "
+                    f"{response.request.method} {response.request.url.path}"
+                ), request=error.request, response=error.response,
+            ) from None
+
+    raise httpx.HTTPStatusError(
+        f"VoiceStudio returned HTTP {response.status_code} for "
+        f"{response.request.method} {response.request.url.path}: {detail}",
+        request=response.request,
+        response=response,
+    )
+
+
+# A JSON error detail is a few hundred bytes; anything past this is a proxy
+# or HTML error page, not worth holding in the agent process.
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+async def _buffered_error_response(response):
+    """A buffered copy of a failed *streamed* response, safe to read ``detail`` from.
+
+    Reads at most ``_MAX_ERROR_BODY_BYTES`` of the body. A larger body is
+    dropped (the copy is empty), so ``_raise_for_backend_status`` falls back to
+    the plain status message instead of buffering an unbounded error page.
+    Only the content type is carried over: the chunks are already decoded, so
+    the original Content-Encoding/Length would no longer describe them."""
+    import httpx
+
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) > _MAX_ERROR_BODY_BYTES:
+            body.clear()
+            break
+    headers = {}
+    if content_type := response.headers.get("content-type"):
+        headers["content-type"] = content_type
+    return httpx.Response(
+        response.status_code,
+        headers=headers,
+        content=bytes(body),
+        request=response.request,
+    )
+
+
+async def _raise_for_streamed_status(response) -> None:
+    """``_raise_for_backend_status`` for a *streamed* response.
+
+    Only a 4xx/5xx body can hold a ``detail``, so only those are buffered
+    (bounded). Anything else that is not a 2xx, such as a redirect, is raised
+    on the original response without touching its body, so a slow body
+    cannot stall the call and the ``Location`` header stays available."""
+    if response.is_error:
+        _raise_for_backend_status(await _buffered_error_response(response))
+    _raise_for_backend_status(response)
+
+
+# ── Output mode + the base path boundary ─────────────────────────────────
+# An LLM agent that receives a WAV as base64 pays for every byte in context:
+# a 1.4 s clip already brushes per-result token caps, and a paragraph of
+# narration blows them outright. The ElevenLabs MCP settled this with an
+# OUTPUT_MODE (files / resources / both) and a BASE_PATH that doubles as the
+# security boundary for file-shaped inputs; the same two knobs here, named in
+# the OMNIVOICE_* family the rest of the server reads.
+
+_OUTPUT_MODES = ("resources", "files", "both")
+_MAX_INPUT_BYTES = 200 * 1024 * 1024
+_SAFE_AUDIO_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SPEECH_FORMATS = ("wav", "ogg", "opus")
+
+
+def _output_mode() -> str:
+    """How generate_speech hands audio back (OMNIVOICE_MCP_OUTPUT_MODE).
+
+    'resources' is the original base64-inline contract and stays the default
+    so existing integrations see no change; 'files' returns a URL to the
+    render (plus a file under the base path when configured); 'both'
+    returns everything. Anything unrecognized falls back to 'resources' with
+    a warning rather than failing the tool."""
+    mode = os.environ.get("OMNIVOICE_MCP_OUTPUT_MODE", "resources").strip().lower()
+    if mode not in _OUTPUT_MODES:
+        logger.warning(
+            "OMNIVOICE_MCP_OUTPUT_MODE=%r is not one of %s; using 'resources'",
+            mode, _OUTPUT_MODES,
+        )
+        return "resources"
+    return mode
+
+
+def _base_path() -> "str | None":
+    """The one directory agents may read audio from and receive files in
+    (OMNIVOICE_MCP_BASE_PATH), realpath'd; None when unset."""
+    raw = os.environ.get("OMNIVOICE_MCP_BASE_PATH", "").strip()
+    if not raw:
+        return None
+    return os.path.realpath(os.path.expanduser(raw))
+
+
+def _resolve_under_base(path: str) -> str:
+    """Absolute realpath of ``path`` when it lies inside the base path.
+
+    Relative paths resolve against the base; absolute paths must already be
+    inside it. Both sides are realpath'd, so a symlink pointing outward cannot
+    smuggle a read in. Raises ValueError with an agent-legible reason when no
+    base path is configured or the path escapes it."""
+    base = _base_path()
+    if base is None:
+        raise ValueError(
+            "OMNIVOICE_MCP_BASE_PATH is not set; file paths are refused until it "
+            "names a directory"
+        )
+    candidate = os.path.realpath(os.path.join(base, os.path.expanduser(path)))
+    if not _path_is_under_base(base, candidate):
+        raise ValueError(f"{path!r} resolves outside OMNIVOICE_MCP_BASE_PATH")
+    return candidate
+
+
+def _opened_file_is_confined(fd: int, resolved: str, base: str) -> bool:
+    """Verify that an opened descriptor still names a file under ``base``."""
+    proc_fd = f"/proc/self/fd/{fd}"
+    if os.path.exists(proc_fd):
+        return _path_is_under_base(base, os.path.realpath(proc_fd))
+    try:
+        current = os.path.realpath(resolved)
+        return _path_is_under_base(base, current) and os.path.samestat(
+            os.fstat(fd), os.stat(current, follow_symlinks=False)
+        )
+    except OSError:
+        return False
+
+
+def _path_is_under_base(base: str, candidate: str) -> bool:
+    try:
+        common = os.path.commonpath([base, candidate])
+    except ValueError:  # different drives on Windows
+        return False
+    return os.path.normcase(common) == os.path.normcase(base)
+
+
+def _open_under_base(path: str, flags: int, *, mode: int = 0o600) -> tuple[int, str]:
+    """Open ``path`` without following a component replaced after validation."""
+    base = _base_path()
+    if base is None:
+        raise ValueError(
+            "OMNIVOICE_MCP_BASE_PATH is not set; file paths are refused until it "
+            "names a directory"
+        )
+    resolved = _resolve_under_base(path)
+    relative = os.path.relpath(resolved, base)
+    parts = [part for part in relative.split(os.sep) if part not in ("", ".")]
+    if not parts or parts[0] == os.pardir:
+        raise ValueError(f"{path!r} resolves outside OMNIVOICE_MCP_BASE_PATH")
+
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    close_on_exec = getattr(os, "O_CLOEXEC", 0)
+    binary = getattr(os, "O_BINARY", 0)
+    file_flags = flags | no_follow | close_on_exec | binary
+    supports_dir_fd = os.open in getattr(os, "supports_dir_fd", ())
+    directory_flag = getattr(os, "O_DIRECTORY", 0)
+
+    if supports_dir_fd and directory_flag:
+        directory_flags = os.O_RDONLY | directory_flag | no_follow | close_on_exec
+        directory_fd = os.open(base, directory_flags)
+        try:
+            for component in parts[:-1]:
+                next_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+                os.close(directory_fd)
+                directory_fd = next_fd
+            fd = os.open(parts[-1], file_flags, mode, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+    else:
+        fd = os.open(resolved, file_flags, mode)
+
+    if not _opened_file_is_confined(fd, resolved, base):
+        os.close(fd)
+        raise ValueError(f"{path!r} resolves outside OMNIVOICE_MCP_BASE_PATH")
+    return fd, resolved
+
+
+def _read_input_audio(
+    audio_base64: "str | None",
+    audio_path: "str | None",
+    *,
+    label: str = "audio_base64",
+    too_big: str = "audio exceeds 200 MB limit",
+) -> "tuple[bytes | None, str | None]":
+    """Audio bytes from exactly one of the two input lanes, or (None, error).
+
+    The base64 lane keeps its data-URI tolerance and 200 MB cap; the path lane
+    is honored only inside the base path (the security boundary) and applies
+    the same cap to the file's size before reading it."""
+    if bool(audio_base64) == bool(audio_path):
+        return None, f"pass exactly one of {label} or the matching *_path argument"
+    if audio_path:
+        try:
+            fd, _resolved = _open_under_base(audio_path, os.O_RDONLY)
+        except ValueError as e:
+            return None, str(e)
+        except FileNotFoundError:
+            return None, f"no such file under OMNIVOICE_MCP_BASE_PATH: {audio_path!r}"
+        except OSError as e:
+            return None, f"could not safely read {audio_path!r}: {e}"
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None, f"{audio_path!r} is not a regular file"
+            if info.st_size > _MAX_INPUT_BYTES:
+                return None, too_big
+            raw = handle.read(_MAX_INPUT_BYTES + 1)
+        if len(raw) > _MAX_INPUT_BYTES:
+            return None, too_big
+        if not raw:
+            return None, f"{label} is empty"
+        return raw, None
+    encoded = (
+        audio_base64.split(",", 1)[-1]
+        if audio_base64.startswith("data:")
+        else audio_base64
+    )
+    max_encoded_bytes = 4 * ((_MAX_INPUT_BYTES + 2) // 3)
+    if len(encoded) > max_encoded_bytes:
+        return None, too_big
+    raw = _decode_ref_audio(audio_base64)
+    if raw is None:
+        return None, f"{label} is not valid base64"
+    if not raw:
+        return None, f"{label} is empty"
+    if len(raw) > _MAX_INPUT_BYTES:
+        return None, too_big
+    return raw, None
+
+
+async def _write_output(audio_id: str, raw: bytes, format: str = "wav") -> str:
+    """Write the actual requested container inside the confined base path."""
+    if not _SAFE_AUDIO_ID.fullmatch(audio_id):
+        raise ValueError("backend returned an invalid X-Audio-Id header")
+    if format not in _SPEECH_FORMATS:
+        raise ValueError(f"unsupported speech format {format!r}; choose wav, ogg or opus")
+    if format != "wav":
+        from services.audio_io import encode_ogg_opus
+        raw = await encode_ogg_opus(raw)
+    base = _base_path()
+    os.makedirs(base, exist_ok=True)
+    filename = f"{audio_id}.{format}"
+    fd, path = _open_under_base(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+    return path
+
+
+# Extra seconds a tool waits past the backend's own budget, so the backend's
+# error (which says what ran out) reaches the agent instead of an empty
+# client-side timeout (#2040).
+_BACKEND_GRACE_S = 30.0
+
+# Torch-free mirrors of the desktop backstop and model_manager's guard.
+# tests/test_generate_abort_budget.py keeps these in sync with their sources.
+_GENERATE_SIDECAR_FLOOR_S = 900.0
+_GENERATE_SIDECAR_GRACE_S = 5.0
+_GENERATE_PROGRESS_BUDGETS = 3.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number; using %g", name, raw, default)
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def _backend_budget_s(kind: str, text: str = "", *, duration_s: float | None = None) -> float | None:
+    """The backend's own execution budget for this kind of request, read from
+    the environment variables and defaults the backend itself uses.
+
+    The MCP server cannot see which device the backend runs on, so generation
+    assumes the larger CPU base. The backend still stops a job at its own
+    budget; this only keeps the tool from giving up first.
+    """
+    if kind == "transcribe":
+        # run_transcribe_guarded starts this clock when the job is submitted,
+        # so time spent queued in the pool already counts against it.
+        from core.asr_budget import transcribe_budget_s
+        return transcribe_budget_s(duration_s)
+    if kind == "generate":
+        base = max(
+            _env_seconds("OMNIVOICE_GENERATE_TIMEOUT_S", 300.0),
+            _env_seconds("OMNIVOICE_CPU_GENERATE_TIMEOUT_S", 600.0),
+        )
+        # Shared with the backend's rule (core.generate_budget): covers the
+        # legacy length bonus AND the automatic CPU ceiling (the backend budgets
+        # the NORMALIZED text, whose length this tool cannot see) — the tool
+        # must never give up before the backend does (#2609).
+        from core.generate_budget import client_execution_budget_s
+
+        execution = client_execution_budget_s(
+            max(base, _GENERATE_SIDECAR_FLOOR_S), len(text or ""),
+            cpu_auto_possible=not os.environ.get("OMNIVOICE_CPU_GENERATE_TIMEOUT_S", "").strip(),
+        ) + _GENERATE_SIDECAR_GRACE_S
+        # Classic /generate sends no response until the whole render finishes.
+        # Cold loading and queueing have separate clocks; fresh chunk-progress
+        # heartbeats can then extend execution by up to three more budgets.
+        # Waiting only for queue + execution cuts off healthy CPU renders.
+        model_load = max(30.0, _env_seconds("OMNIVOICE_MODEL_LOAD_TIMEOUT", 1200.0))
+        extension_cap = _env_seconds(
+            "OMNIVOICE_PROGRESS_EXTENSION_CAP_S",
+            _env_seconds("OMNIVOICE_MODEL_LOAD_TIMEOUT_S", 1800.0),
+        )
+        extension = max(extension_cap, _GENERATE_PROGRESS_BUDGETS * execution)
+        queue = _env_seconds("OMNIVOICE_GPU_QUEUE_TIMEOUT_S", 1800.0)
+        # A clone without a cached reference transcript first runs a separate
+        # guarded ASR job. That job uses generate_timeout_s("") without an
+        # engine: no length bonus or sidecar grace, but its own queue and
+        # progress extension. MCP cannot see whether the profile needs it.
+        reference = queue + base + max(extension_cap, _GENERATE_PROGRESS_BUDGETS * base)
+        return (
+            model_load
+            + reference
+            + queue
+            + execution
+            + extension
+        )
+    return None
+
+
+def _post_timeout_s(kind: str = "", text: str = "", *, duration_s: float | None = None) -> float:
+    """Seconds a tool waits on a backend POST.
+
+    An explicit OMNIVOICE_MCP_TIMEOUT_S wins. Otherwise the tool waits for the
+    backend's own budget for that request plus a grace period, and never less
+    than 120 s. A fixed 120 s used to cut off transcriptions the backend would
+    have finished (its ASR budget is 300 s) with an empty error (#2040).
+    """
+    if os.environ.get("OMNIVOICE_MCP_TIMEOUT_S", "").strip():
+        return _env_seconds("OMNIVOICE_MCP_TIMEOUT_S", 120.0)
+    budget = _backend_budget_s(kind, text, duration_s=duration_s)
+    return 120.0 if budget is None else max(120.0, budget + _BACKEND_GRACE_S)
+
+
+def _uploaded_audio_duration(raw: bytes) -> float | None:
+    """Probe the exact upload, including the base64 lane, outside the event loop."""
+    import tempfile
+    from services.ffmpeg_utils import probe_audio_duration
+
+    from pathlib import Path
+    try:
+        with tempfile.TemporaryDirectory(prefix="voice-mcp-asr-") as scratch:
+            path = Path(scratch) / ("audio" + _sniff_audio_ext(raw))
+            path.write_bytes(raw)
+            return probe_audio_duration(str(path))
+    except OSError:
+        return None
+
+
+def _maybe_number(value):
+    """A response-header number as a number, or the raw text (e.g. '?')."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return value
+
+
+async def _speech_result(
+    audio_id: str, gen_time, duration, raw: bytes, api_base: str, format: str = "wav"
+) -> dict:
+    """Shape the reply; resource bytes stay WAV, file and URL match format."""
+    if format not in _SPEECH_FORMATS:
+        raise ValueError(f"unsupported speech format {format!r}; choose wav, ogg or opus")
+    if not _SAFE_AUDIO_ID.fullmatch(audio_id):
+        raise ValueError("backend returned an invalid X-Audio-Id header")
+    mode = _output_mode()
+    if format != "wav" and mode == "resources":
+        raise ValueError("Ogg/Opus output requires MCP files or both output mode")
+    out = {
+        "audio_id": audio_id,
+        "generation_time_s": gen_time,
+        "audio_duration_s": duration,
+        "format": format,
+        "output_mode": mode,
+    }
+    if mode in ("files", "both"):
+        out["audio_url"] = f"{api_base.rstrip('/')}/audio/{audio_id}.{format}"
+        if _base_path() is not None:
+            out["output_path"] = await _write_output(audio_id, raw, format)
+        else:
+            out["note"] = "set OMNIVOICE_MCP_BASE_PATH to also receive the audio as a file"
+    if mode in ("resources", "both"):
+        out["wav_base64"] = base64.b64encode(raw).decode("ascii")
+    return out
+
+
 # ── Lazy imports — keeps startup fast when not using MCP ────────────────
 
 
@@ -89,14 +609,185 @@ def _ensure_mcp():
         msg = (
             f"MCP SDK import failed ({e}). The `mcp` package ships with the "
             "app environment — the launcher's Clean & Retry (or `uv sync`) "
-            "reinstalls it. For a standalone run: pip install 'mcp[cli]'."
+            "reinstalls it. For a standalone run: pip install \"mcp[cli]\"."
         )
         logger.error(msg)
         raise ImportError(msg) from e
 
 
-def create_mcp_server():
-    """Build and return the FastMCP server instance."""
+_DELEGATED_CALLER_HEADER = "X-OmniVoice-Delegated"
+_UNAVAILABLE_CALLER = object()
+
+
+def _current_http_request(server):
+    """The live MCP HTTP request for ``server``, or None on the stdio transport.
+
+    ``server`` is the FastMCP instance the caller was built from, passed in
+    rather than read from a module global: this accessor runs outside
+    ``create_mcp_server``, where the instance only exists as a local name, so a
+    global lookup would raise, get swallowed below, and silently report "no HTTP
+    request" for every HTTP caller. That would drop the delegated marker and
+    hand the caller the loopback tier, which is the bug this whole check exists
+    to prevent, so the binding is pinned by a test.
+
+    Only a successfully read context whose request is None proves the local
+    stdio transport. Missing/broken SDK context is an unresolved caller, never
+    evidence of local privilege.
+    """
+    try:
+        return server.get_context().request_context.request
+    except Exception:
+        logger.debug("MCP request context unavailable", exc_info=True)
+        return _UNAVAILABLE_CALLER
+
+
+def mcp_caller_is_privileged(request) -> bool:
+    """Whether the caller behind ``request`` proved an admin credential.
+
+    ``request is None`` means there is no HTTP request at all — the stdio
+    transport, i.e. a local MCP client — and keeps its existing privileged
+    position. Anything else must prove the master API key or an admin session
+    through a channel the backend itself honours (``Authorization: Bearer``,
+    ``?api_key=``, the ``ov_session`` cookie, or the legacy ``ov_key`` cookie),
+    which is what :func:`core.auth.credential_principal` decides. Cookie-based
+    tool calls also require the inbound Origin and CSRF proof. The share
+    PIN does not count: it is a 6-digit consumption credential (#4128), so a
+    PIN-holding LAN guest lands in the delegated tier below instead of
+    inheriting the loopback tier.
+
+    Never invent a credential channel here. A caller this function wrongly
+    calls privileged is not marked, so an HTTP loopback caller could gain
+    local administrator access. A wrong "yes" escalates privilege; a wrong
+    "no" only refuses.
+    """
+    if request is None:
+        return True
+    if request is _UNAVAILABLE_CALLER:
+        return False
+    try:
+        from core.auth import CredentialTransport, credential_principal
+        from core.csrf import cookie_csrf_allowed
+
+        principal = credential_principal(request)
+        if principal is None:
+            return False
+        if principal.transport in {CredentialTransport.COOKIE, CredentialTransport.LEGACY_COOKIE}:
+            # tools/call is an HTTP POST that can mutate the backend. Never
+            # turn an ambient cookie into the bridge's local operator tier.
+            return cookie_csrf_allowed(request)
+        return True
+    except Exception:
+        # Never let the privilege probe raise inside a tool call — and never
+        # fail open: an unresolved caller is delegated, not privileged.
+        logger.debug("MCP caller privilege probe failed", exc_info=True)
+        return False
+
+
+def _delegated_request_headers(request) -> dict[str, str]:
+    """Extra headers for the in-process backend request behind one tool call.
+
+    Only a caller that could NOT prove an admin credential is marked: the
+    backend then stops treating an HTTP loopback caller as the local operator
+    and asks for a credential like any other remote client. A caller that did
+    prove one retains its actual peer and forwarded credential; the backend's
+    desktop/server-mode rules still apply. The stdio
+    transport has no HTTP request at all and is a local client, so it is never
+    marked.
+    """
+    if mcp_caller_is_privileged(request):
+        return {}
+    try:
+        from api.dependencies import DELEGATED_CALLER_HEADER
+
+        header_name = DELEGATED_CALLER_HEADER
+    except Exception:  # pragma: no cover — the constant is part of the module
+        header_name = _DELEGATED_CALLER_HEADER
+    return {header_name: "1"}
+
+
+def _http_backend_params(request) -> dict[str, str]:
+    """Keep the legacy query channel master-only; do not promote it to Bearer.
+
+    The caller already selected URL authentication. Native clients should use
+    Authorization instead, avoiding keys in request/access-log URLs.
+    """
+    if request is None or request is _UNAVAILABLE_CALLER:
+        return {}
+    key = request.query_params.get("api_key", "").strip()
+    return {"api_key": key} if key else {}
+
+
+def _http_backend_headers(request, base_url: str) -> dict[str, str]:
+    """Forward an HTTP caller's own auth, never the MCP process's operator key.
+
+    A confirmed stdio session is the only caller allowed to use the configured
+    backend key. The marker follows every HTTP caller to a loopback
+    backend, where losing it would turn the bridge back into an administrator.
+    Only recognized credential channels are forwarded; unrelated cookies and
+    headers belong to the inbound request and must not leak to another backend.
+    """
+    from http.cookies import SimpleCookie
+    import ipaddress
+    from urllib.parse import urlsplit
+    from core.auth import (
+        DELEGATED_CONSUMER_HEADER, authorization_credential_present,
+        authorization_header, is_loopback,
+    )
+
+    if request is None:
+        from services.network_share import backend_auth_headers
+        return backend_auth_headers(base_url)
+    # An explicit HTTP backend can be a different installation, even when it
+    # is reached through loopback. Its own credential check is authoritative;
+    # proving this MCP host's key must never borrow that backend's local tier.
+    result = {_DELEGATED_CALLER_HEADER: "1"}
+    if (request is _UNAVAILABLE_CALLER or request.client is None
+            or not is_loopback(request.client.host)):
+        result[DELEGATED_CONSUMER_HEADER] = "1"
+    if request is _UNAVAILABLE_CALLER:
+        return result
+    query = request.query_params
+    cookies = SimpleCookie()
+    for name in ("ov_session", "ov_key", "ov_pin"):
+        value = request.cookies.get(name)
+        if value:
+            cookies[name] = value
+    if authorization_credential_present(request):
+        result["Authorization"] = authorization_header(request)
+    if cookies:
+        result["Cookie"] = cookies.output(header="", sep=";").strip()
+    pin = request.headers.get("x-omnivoice-pin", "").strip() or query.get("pin", "").strip()
+    if pin:
+        result["X-OmniVoice-Pin"] = pin
+    csrf = request.headers.get("x-voicestudio-csrf")
+    if csrf:
+        result["X-VoiceStudio-CSRF"] = csrf
+    origin = request.headers.get("origin")
+    if origin:
+        # Preserve browser proof, without inventing an approved origin or a
+        # CSRF marker for a native caller. The destination validates both.
+        result["Origin"] = origin
+    if any(name in result for name in ("Authorization", "Cookie", "X-OmniVoice-Pin")) or _http_backend_params(request):
+        target = urlsplit(base_url)
+        host = (target.hostname or "").strip("[]")
+        try:
+            loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+        if target.scheme != "https" and not (target.scheme == "http" and loopback):
+            raise ValueError("Remote MCP backend credentials require HTTPS")
+    return result
+
+
+def create_mcp_server(app=None):
+    """Build and return the FastMCP server instance.
+
+    ``app`` is the backend ASGI app this server is mounted on. When given,
+    tool calls reach the API in-process, preserving the caller's tier rather
+    than borrowing the transport's loopback privilege. Standalone runs (no
+    app), and explicit API URL overrides, reach the backend over HTTP with the
+    caller's own credentials. Confirmed stdio sessions remain local operators.
+    """
     FastMCP = _ensure_mcp()
     mcp = FastMCP(
         "VoiceStudio",
@@ -136,21 +827,82 @@ def create_mcp_server():
     # ── Helpers ─────────────────────────────────────────────────────────
 
     def _api_base() -> str:
-        return os.environ.get("OMNIVOICE_API_URL", "http://localhost:3900")
+        # Follows the backend's real bind host/port (OMNIVOICE_PORT), not a
+        # hard-coded 3900 — Electron moves the port via OMNIVOICE_PORT only.
+        # Also the public base of the `audio_url` returned in files mode.
+        from services.network_share import backend_self_url
+        return backend_self_url()
+
+    def _client(timeout: float) -> "httpx.AsyncClient":
+        import httpx
+        request = _current_http_request(mcp)
+        # OMNIVOICE_API_URL is an explicit "send tool calls there" override.
+        if app is not None and not os.environ.get("OMNIVOICE_API_URL", "").strip():
+            # HTTP re-entry must preserve the real peer and credentials for
+            # consumer gates too; an admin-only marker cannot stop a forged
+            # loopback peer from bypassing require_consumer. Only confirmed
+            # stdio is a local process. Missing SDK context has no trusted peer.
+            peer = None
+            base = "http://127.0.0.1"
+            if request is None:
+                peer = ("127.0.0.1", 0)
+            elif request is not _UNAVAILABLE_CALLER and request.client is not None:
+                peer = (request.client.host, request.client.port)
+            if request is not None and request is not _UNAVAILABLE_CALLER:
+                # Origin/CSRF checks must see the original destination too,
+                # including a nondefault port. No network uses this URL.
+                from core.csrf import effective_scheme
+                base = str(request.url.replace(
+                    scheme=effective_scheme(request), path="/", query="", fragment="",
+                ))
+            from core.auth import DELEGATED_CONSUMER_HEADER
+
+            headers = (
+                _http_backend_headers(request, "http://127.0.0.1")
+                if request is not None else {}
+            )
+            # Here the socket peer already represents the original caller.
+            headers.pop(DELEGATED_CONSUMER_HEADER, None)
+            headers.pop(_DELEGATED_CALLER_HEADER, None)
+            headers.update(_delegated_request_headers(request))
+            return httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=peer),
+                base_url=base,
+                timeout=timeout,
+                headers=headers,
+                params=_http_backend_params(request),
+            )
+        base = _api_base()
+        return httpx.AsyncClient(
+            base_url=base, timeout=timeout, headers=_http_backend_headers(request, base),
+            params=_http_backend_params(request),
+        )
 
     async def _api_get(path: str):
-        import httpx
-        async with httpx.AsyncClient(base_url=_api_base(), timeout=30) as c:
+        async with _client(30) as c:
             r = await c.get(path)
-            r.raise_for_status()
+            _raise_for_backend_status(r)
             return r.json()
 
-    async def _api_post_form(path: str, data: dict, files: dict | None = None):
-        import httpx
-        async with httpx.AsyncClient(base_url=_api_base(), timeout=120) as c:
+    async def _api_post_form(
+        path: str, data: dict, files: dict | None = None, *, timeout: float | None = None
+    ):
+        wait = _post_timeout_s() if timeout is None else timeout
+        async with _client(wait) as c:
             r = await c.post(path, data=data, files=files or {})
-            r.raise_for_status()
+            _raise_for_backend_status(r)
             return r
+
+    async def _submit_json(path: str, body: dict):
+        timeout = _post_timeout_s()
+        async with _client(timeout) as client:
+            response = await client.post(path, json=body)
+            _raise_for_backend_status(response)
+            decoded = response.json()
+        return decoded
+
+    def _request_failure(exc: Exception) -> str:
+        return json.dumps({"error": f"VoiceStudio backend request failed: {exc}"})
 
     # ── Tools ───────────────────────────────────────────────────────────
 
@@ -159,42 +911,68 @@ def create_mcp_server():
 
         FastMCP exposes the HTTP request via its request context on the
         Streamable-HTTP transport; stdio clients (and any version where the
-        accessor differs) simply resolve to None and fall back to the
-        global default voice."""
-        try:
-            req = mcp.get_context().request_context.request
-            if req is not None:
-                return req.headers.get("x-omnivoice-client-id")
-        except Exception:
-            pass
+        accessor differs) simply resolve to None and use the backend's
+        default voice."""
+        request = _current_http_request(mcp)
+        if request is not None:
+            try:
+                return request.headers.get("x-omnivoice-client-id")
+            except Exception:
+                pass
         return None
 
     @mcp.tool()
     async def generate_speech(
         text: str,
-        language: str = "Auto",
+        language: str | None = None,
         profile_id: str | None = None,
         instruct: str | None = None,
         speed: float = 1.0,
         steps: int = 16,
+        format: str = "wav",
+        paragraph_gap_ms: int = 0,
+        trim_engine_silence: bool = False,
     ) -> str:
         """Generate speech audio from text.
 
+        Inline markup: ``[pause 800ms]`` inserts silence; ``[slow]…[/slow]``,
+        ``[fast]…[/fast]``, ``[emphasis]…[/emphasis]`` change the pace of a run
+        and ``[spell]…[/spell]`` spells it out. Tags are never spoken.
+
         Args:
             text: The text to synthesize into speech.
-            language: Target language (ISO code or 'Auto'). 646 languages supported.
+            language: Target ISO language code or "Auto"; 646 languages are
+                supported. Omit it to use the saved voice language. Passing
+                "Auto" explicitly overrides that saved choice.
             profile_id: ID of a saved voice profile to clone. Omit to use this
-                agent's bound voice (Settings → MCP), else the global default.
+                agent's bound voice (Settings → MCP), else the default voice.
             instruct: Style instruction (e.g. 'whisper', 'excited', 'narrator').
             speed: Speech speed multiplier (0.5–2.0, default 1.0).
             steps: Diffusion steps (8=fast/draft, 16=balanced, 32=quality).
+            format: File and URL format: wav (default), ogg or opus. Both
+                ogg and opus carry Opus in Ogg; requires files/both mode and ffmpeg.
+            paragraph_gap_ms: Silence at each blank line (0–5000 ms, default 0
+                = off). Narration usually wants 600–1000.
+            trim_engine_silence: Strip the engine's own lead-in/tail silence from
+                every chunk so the gaps are exactly as long as asked.
 
         Returns:
-            JSON with audio_id, generation_time, audio_duration, and
-            base64-encoded WAV data.
+            JSON with audio_id, generation_time_s, audio_duration_s and the
+            audio shaped by OMNIVOICE_MCP_OUTPUT_MODE: base64 WAV data
+            ('resources', the default), a URL plus an optional file ('files'),
+            or both ('both'). Prefer 'files' for LLM agents.
         """
+        if format not in _SPEECH_FORMATS:
+            raise ValueError(f"unsupported speech format {format!r}; choose wav, ogg or opus")
+        if format != "wav" and _output_mode() == "resources":
+            raise ValueError("Ogg/Opus output requires MCP files or both output mode")
+        if format != "wav" and _base_path() is not None:
+            from services.ffmpeg_utils import find_ffmpeg
+            import asyncio
+            if not await asyncio.to_thread(find_ffmpeg):
+                raise RuntimeError("Ogg/Opus file output requires local ffmpeg; install it or set FFMPEG_PATH")
         # Per-agent voice binding (Wave 2.2): explicit arg wins; otherwise
-        # resolve this client's bound profile, then the global default.
+        # resolve this client's bound profile.
         client_id = _current_client_id()
         try:
             from services import mcp_bindings
@@ -206,30 +984,41 @@ def create_mcp_server():
 
         form = {
             "text": text,
-            "language": language,
             "speed": str(speed),
             "num_step": str(steps),
         }
+        if language:
+            form["language"] = language
         if profile_id:
             form["profile_id"] = profile_id
         if instruct:
             form["instruct"] = instruct
+        # Sent only when set, so the request stays identical for old backends.
+        if paragraph_gap_ms:
+            form["paragraph_gap_ms"] = str(int(paragraph_gap_ms))
+        if trim_engine_silence:
+            form["trim_engine_silence"] = "true"
 
-        r = await _api_post_form("/generate", data=form)
+        r = await _api_post_form(
+            "/generate", data=form, timeout=_post_timeout_s("generate", text)
+        )
 
         audio_id = r.headers.get("X-Audio-Id", "unknown")
-        gen_time = r.headers.get("X-Gen-Time", "?")
-        duration = r.headers.get("X-Audio-Duration", "?")
+        gen_time = _maybe_number(r.headers.get("X-Gen-Time", "?"))
+        duration = _maybe_number(r.headers.get("X-Audio-Duration", "?"))
+        if format != "wav":
+            if not _SAFE_AUDIO_ID.fullmatch(audio_id):
+                raise ValueError("backend returned an invalid X-Audio-Id header")
+            # The MCP process may run on a different host: only the backend can
+            # prove the returned URL is actually encodable. Stream to avoid
+            # buffering another full audio copy in the agent process.
+            async with _client(300) as c:
+                async with c.stream("GET", f"/audio/{audio_id}.{format}") as encoded:
+                    await _raise_for_streamed_status(encoded)
 
-        wav_b64 = base64.b64encode(r.content).decode("ascii")
-
-        return (
-            f'{{"audio_id":"{audio_id}",'
-            f'"generation_time_s":{gen_time},'
-            f'"audio_duration_s":{duration},'
-            f'"format":"wav",'
-            f'"wav_base64":"{wav_b64}"}}'
-        )
+        return json.dumps(await _speech_result(
+            audio_id, gen_time, duration, r.content, _api_base(), format
+        ))
 
     @mcp.tool()
     async def list_voices() -> str:
@@ -239,7 +1028,7 @@ def create_mcp_server():
         and personality.
         """
         profiles = await _api_get("/profiles")
-        return str(profiles)
+        return json.dumps(profiles)
 
     @mcp.tool()
     async def list_personalities() -> str:
@@ -249,7 +1038,7 @@ def create_mcp_server():
         instruct text. Use the instruct text with generate_speech.
         """
         presets = await _api_get("/personalities")
-        return str(presets)
+        return json.dumps(presets)
 
     @mcp.tool()
     async def list_languages() -> str:
@@ -262,42 +1051,57 @@ def create_mcp_server():
             '{"total":646,"popular":['
             '"en","es","fr","de","it","pt","ru","ja","ko","zh",'
             '"ar","hi","tr","nl","pl","sv","da","fi","no","el"'
-            '],"note":"Pass any ISO 639 code or set language=Auto for detection."}'
+            '],"note":"Pass any ISO 639 code or set language=Auto for detection. '
+            'pt-BR and pt-PT select Brazilian or European Portuguese; pt means pt-BR."}'
         )
 
     @mcp.tool()
-    async def transcribe(audio_base64: str, language: str | None = None) -> str:
+    async def transcribe(
+        audio_base64: str | None = None,
+        audio_path: str | None = None,
+        language: str | None = None,
+    ) -> str:
         """Transcribe spoken audio to text.
+
+        Pass exactly one of audio_base64 or audio_path.
 
         Args:
             audio_base64: Base64-encoded audio bytes (wav/mp3/webm/m4a).
+            audio_path: Path to an audio file under OMNIVOICE_MCP_BASE_PATH
+                (relative to it, or absolute inside it). The base path is the
+                security boundary: with none configured, paths are refused.
+                Prefer this lane for LLM agents - the audio never enters the
+                agent's context.
             language: Optional language hint; omit for auto-detect.
 
         Returns:
             JSON with the recognized text, language, and duration.
         """
-        try:
-            raw = base64.b64decode(audio_base64, validate=True)
-        except Exception:
-            return '{"error":"audio_base64 is not valid base64"}'
-        # 200 MB cap — same spirit as voicebox's transcribe gate. Keeps a
-        # buggy/hostile agent from posting an unbounded blob.
-        if len(raw) > 200 * 1024 * 1024:
-            return '{"error":"audio exceeds 200 MB limit"}'
+        # 200 MB cap on both lanes — same spirit as voicebox's transcribe
+        # gate. Keeps a buggy/hostile agent from posting an unbounded blob.
+        raw, err = _read_input_audio(audio_base64, audio_path)
+        if err:
+            return json.dumps({"error": err})
         data = {}
         if language:
             data["language"] = language
+        import asyncio
+        duration_s = None
+        if not os.environ.get("OMNIVOICE_MCP_TIMEOUT_S", "").strip():
+            duration_s = await asyncio.to_thread(_uploaded_audio_duration, raw)
         r = await _api_post_form(
             "/transcribe", data=data,
-            files={"audio": ("audio.wav", raw, "application/octet-stream")},
+            files={"audio": (f"audio{_sniff_audio_ext(raw)}", raw,
+                             "application/octet-stream")},
+            timeout=_post_timeout_s("transcribe", duration_s=duration_s),
         )
-        return str(r.json())
+        return json.dumps(r.json())
 
     @mcp.tool()
     async def check_health() -> str:
         """Check if the VoiceStudio backend is running and what GPU device is active."""
         info = await _api_get("/health")
-        return str(info)
+        return json.dumps(info)
 
     # ── Resources ───────────────────────────────────────────────────────
 
@@ -307,27 +1111,29 @@ def create_mcp_server():
         profiles = await _api_get("/profiles")
         for p in profiles:
             if p.get("id") == profile_id:
-                return str(p)
-        return f'{{"error":"Voice profile {profile_id} not found"}}'
+                return json.dumps(p)
+        return json.dumps({"error": f"Voice profile {profile_id} not found"})
 
     @mcp.resource("history://recent")
     async def get_recent_history() -> str:
         """Get the 20 most recent generation history items."""
         history = await _api_get("/history")
-        return str(history[:20])
+        return json.dumps(history[:20])
 
     @mcp.tool()
     async def clone_voice(
         name: str,
-        ref_audio_base64: str,
+        ref_audio_base64: str | None = None,
         ref_text: str = "",
         instruct: str = "",
         language: str = "Auto",
+        ref_audio_path: str | None = None,
     ) -> str:
         """Clone a new voice profile from a reference audio sample.
 
         The new voice is immediately available for use with generate_speech
-        (pass the returned profile_id as the profile_id argument).
+        (pass the returned profile_id as the profile_id argument). Pass
+        exactly one of ref_audio_base64 or ref_audio_path.
 
         Args:
             name: A human-friendly name for the cloned voice.
@@ -338,19 +1144,20 @@ def create_mcp_server():
                 quality for some engines).
             instruct: Optional style instruction (e.g. 'whisper', 'excited').
             language: Language of the reference audio (ISO code or 'Auto').
+            ref_audio_path: Path to the reference audio under
+                OMNIVOICE_MCP_BASE_PATH (relative to it, or absolute inside
+                it); refused when no base path is configured. Prefer this
+                lane for LLM agents - the clip never enters the context.
 
         Returns:
             JSON with the new profile's id, name, and kind.
         """
-        # Reject oversized inputs before decoding (base64 is always larger
-        # than raw, so this is a safe lower bound on the decoded size).
-        if len(ref_audio_base64) > 200 * 1024 * 1024:
-            return '{"error":"reference audio exceeds 200 MB limit"}'
-        raw = _decode_ref_audio(ref_audio_base64)
-        if raw is None:
-            return '{"error":"ref_audio_base64 is not valid base64"}'
-        if not raw:
-            return '{"error":"ref_audio_base64 is empty"}'
+        raw, err = _read_input_audio(
+            ref_audio_base64, ref_audio_path,
+            label="ref_audio_base64", too_big="reference audio exceeds 200 MB limit",
+        )
+        if err:
+            return json.dumps({"error": err})
         import httpx
         try:
             r = await _api_post_form(
@@ -370,18 +1177,128 @@ def create_mcp_server():
             # Cloning commonly fails validation (duplicate name, audio too
             # short, quality gate) — surface the backend's own detail as the
             # structured error the agent expects, not a framework traceback.
-            try:
-                detail = exc.response.json().get("detail")
-            except ValueError:
-                detail = None
-            return json.dumps({"error": str(detail or exc.response.text
-                                             or f"HTTP {exc.response.status_code}")})
+            detail = _backend_error_detail(exc.response)
+            return json.dumps({"error": detail
+                                        or _public_error_text(exc.response.text)
+                                        or f"HTTP {exc.response.status_code}"})
         except (httpx.HTTPError, ValueError) as exc:
             # Transport failures + non-JSON success bodies (proxy error page).
             return json.dumps({"error": f"backend request failed: {exc}"})
         return json.dumps({"profile_id": p["id"], "name": p["name"], "kind": p["kind"]})
 
+    @mcp.tool()
+    async def describe_voice(description: str) -> str:
+        """Preview how a voice description maps onto the design vocabulary.
+
+        Supported choices are gender (male, female); age (child, teenager,
+        young adult, middle-aged, elderly); pitch (very low, low, moderate,
+        high, very high pitch); style (whisper); and English accents
+        (american, british, australian, canadian, indian, japanese, korean,
+        chinese, russian, portuguese accent). For Chinese speech, a dialect
+        overrides the English accent: sichuan, dongbei/northeastern chinese,
+        henan, shaanxi, gansu, guilin, guizhou, jinan, ningxia, qingdao,
+        shijiazhuang, or yunnan. Timbre terms such as "gravelly" and "raspy"
+        and unsupported accents are ignored and returned in ``unmatched``.
+        Use this before ``design_voice`` to inspect the mapping. For voices
+        beyond this vocabulary, use ``clone_voice`` with reference audio.
+        """
+        import httpx
+        try:
+            mapping = await _submit_json("/design/describe", {"description": description})
+        except (httpx.HTTPError, ValueError) as request_error:
+            return _request_failure(request_error)
+        return json.dumps(mapping)
+
+    @mcp.tool()
+    async def design_voice(name: str, description: str, language: str = "Auto") -> str:
+        """Create a stable design voice from a free-text description.
+
+        The description maps to the attributes shown by ``describe_voice``.
+        A description with no matching attribute is refused. The backend
+        attempts to render a fixed-seed identity sample while saving; when the
+        engine is unavailable, the profile remains saved and renders that
+        sample on first use, preserving its identity. Pass the returned
+        ``profile_id`` to ``generate_speech``.
+
+        Args:
+            name: Display name for the saved profile.
+            description: Words to map onto supported design attributes.
+            language: Saved ISO language code or "Auto".
+
+        Returns:
+            JSON containing the profile id, mapped attributes, and unmatched words.
+        """
+        import httpx
+        try:
+            design_map = await _submit_json("/design/describe", {"description": description})
+        except (httpx.HTTPError, ValueError) as request_error:
+            return _request_failure(request_error)
+
+        ignored_words = design_map.get("unmatched", [])
+        if not design_map.get("matched"):
+            return json.dumps({
+                "error": "No supported design trait was found. Check the text with describe_voice first.",
+                "unmatched": ignored_words,
+            })
+        chosen_attrs = design_map.get("attrs", {})
+        profile_fields = {
+            "name": name,
+            "kind": "design",
+            "vd_states": json.dumps(chosen_attrs),
+            "instruct": design_map.get("instruct", ""),
+            "language": language,
+        }
+        try:
+            save_response = await _api_post_form(
+                "/profiles",
+                data=profile_fields,
+                timeout=_post_timeout_s("generate"),
+            )
+        except httpx.HTTPStatusError as status_error:
+            explanation = (
+                _backend_error_detail(status_error.response)
+                or _public_error_text(status_error.response.text)
+                or f"HTTP {status_error.response.status_code}"
+            )
+            return json.dumps({"error": explanation})
+        except httpx.HTTPError as request_error:
+            return _request_failure(request_error)
+
+        try:
+            saved_profile = save_response.json()
+        except ValueError as decode_error:
+            return _request_failure(decode_error)
+        return json.dumps({
+            "profile_id": saved_profile["id"],
+            "name": saved_profile["name"],
+            "kind": saved_profile["kind"],
+            "attrs": chosen_attrs,
+            "unmatched": ignored_words,
+        })
+
     return mcp
+
+
+class _BareMcpPath:
+    """ASGI endpoint for exactly ``/mcp``: re-dispatch as ``/mcp/``.
+
+    A class instance (not a function) so Starlette's ``Route`` treats it as a
+    raw ASGI app with no method restriction — GET (SSE), POST and DELETE all
+    reach the Streamable-HTTP transport. Re-entering the router keeps the
+    mount's own path/root_path handling instead of re-implementing it.
+    """
+
+    def __init__(self, router) -> None:
+        self._router = router
+
+    async def __call__(self, scope, receive, send) -> None:
+        scope = dict(scope)
+        scope["path"] = scope["path"] + "/"
+        raw = scope.get("raw_path")
+        if isinstance(raw, (bytes, bytearray)):
+            path, sep, query = bytes(raw).partition(b"?")
+            scope["raw_path"] = path + b"/" + sep + query
+        await self._router(scope, receive, send)
 
 
 def mount_mcp(app) -> bool:
@@ -394,10 +1311,21 @@ def mount_mcp(app) -> bool:
     boundary, #1143).
     """
     try:
-        mcp = create_mcp_server()
+        mcp = create_mcp_server(app)
         mcp_app = mcp.streamable_http_app()
         app.state.mcp_session_manager = mcp.session_manager
+        # Network Sharing can safely admit this machine's LAN Host headers
+        # while its PIN gate is active, then remove them again on disable.
+        app.state.mcp_transport_security = mcp.settings.transport_security
         app.mount("/mcp", mcp_app)
+        # The mount only matches "/mcp/..."; a bare "/mcp" would fall through
+        # to the SPA StaticFiles mount at "/" (405 on POST) or, without a
+        # built SPA, to a 307 that many MCP clients won't re-POST. Serve the
+        # published "/mcp" URL directly, for every method, ahead of "/".
+        from starlette.routing import Route
+        app.router.routes.append(
+            Route("/mcp", endpoint=_BareMcpPath(app.router), include_in_schema=False)
+        )
         logger.info("MCP app mounted at /mcp")
         return True
     except (Exception, SystemExit) as err:  # noqa: BLE001
@@ -419,6 +1347,13 @@ def main():
     )
     args = parser.parse_args()
 
+    # `python -m backend.mcp_server` runs from the repo root, where the
+    # backend's own packages (services.*, core.*) are not importable; the
+    # embedded mount runs with backend/ on sys.path already.
+    _backend_dir = os.path.dirname(os.path.abspath(__file__))
+    if _backend_dir not in sys.path:
+        sys.path.insert(0, _backend_dir)
+
     try:
         mcp = create_mcp_server()
     except ImportError as e:
@@ -429,7 +1364,9 @@ def main():
 
     if args.sse:
         logger.info("Starting MCP server on SSE transport, port %d", args.port)
-        mcp.run(transport="sse", port=args.port)
+        # FastMCP.run() takes no port: the SSE server listens on settings.port.
+        mcp.settings.port = args.port
+        mcp.run(transport="sse")
     else:
         logger.info("Starting MCP server on stdio transport")
         mcp.run(transport="stdio")

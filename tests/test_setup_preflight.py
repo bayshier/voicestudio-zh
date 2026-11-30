@@ -35,6 +35,19 @@ def _isolated_prefs(monkeypatch, tmp_path):
 
 # ── Shape ────────────────────────────────────────────────────────────────
 
+def _cpu_torch(monkeypatch):
+    """Pin a CPU-only torch so a real CUDA build on the test host cannot claim the
+    GPU before the probe under test (the CUDA build wins on a hybrid host, #4279)."""
+    from types import SimpleNamespace
+
+    stub = SimpleNamespace(
+        version=SimpleNamespace(cuda=None, hip=None),
+        cuda=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", stub)
+
+
 def test_preflight_returns_expected_shape(client):
     """Endpoint always returns {ok, has_warnings, checks[], device}."""
     r = client.get("/setup/preflight")
@@ -145,7 +158,7 @@ def test_preflight_device_summary(client):
     assert d["gpu_backend"] in {"cuda", "rocm", "mps", "cpu"}
     assert d["gpu_vendor"] in {"nvidia", "amd", "apple", "intel", "unknown", "none"}
     # #21: canonical-probe family + VRAM joined the device summary.
-    assert d["gpu_family"] in {"cuda", "rocm", "mps", "xpu", "cpu"}
+    assert d["gpu_family"] in {"cuda", "rocm", "mps", "xpu", "npu", "cpu"}
     assert isinstance(d["vram_gb"], (int, float))
 
 
@@ -194,8 +207,9 @@ def test_preflight_detects_apple_silicon():
         assert info["backend"] == "mps"
 
 
-def test_preflight_handles_missing_nvidia_smi():
-    """When nvidia-smi is absent, vendor falls through (not nvidia)."""
+def test_preflight_handles_missing_nvidia_smi(monkeypatch):
+    """When nvidia-smi is absent and no CUDA build drives a GPU, vendor falls through (not nvidia)."""
+    _cpu_torch(monkeypatch)
     from api.routers.setup.wizard import _detect_gpu, _run_cmd  # noqa
     with patch("api.routers.setup.wizard._run_cmd", return_value=(-1, "")):
         info = _detect_gpu()
@@ -225,8 +239,43 @@ def test_preflight_nvidia_driver_below_min_flags_fail():
     assert any("driver" in n.lower() for n in info["notes"])
 
 
-def test_preflight_amd_flags_warn_when_no_rocm_torch():
+@pytest.mark.parametrize(
+    "platform_, driver, flagged",
+    [
+        ("linux", "524.99", True),
+        ("linux", "525.60.13", False),
+        ("linux", "550.54.14", False),
+        ("win32", "527.56", True),   # 527 < 528.33 Windows floor (#2489)
+        ("win32", "528.33", False),
+        ("win32", "551.23", False),
+    ],
+)
+def test_nvidia_driver_floor_is_cuda12_minor_compat(monkeypatch, platform_, driver, flagged):
+    """525 (Linux) / 528.33 (Windows) is enough for the bundled CUDA 12.8 runtime."""
+    from api.routers.setup import wizard as setup_mod
+
+    monkeypatch.setattr(
+        setup_mod, "_min_nvidia_driver",
+        lambda platform=None, _f=setup_mod._min_nvidia_driver: _f(platform_),
+    )
+
+    def fake_run_cmd(args, timeout=2.0):
+        if args and args[0] == "nvidia-smi":
+            return 0, f"{driver}, NVIDIA GeForce RTX 3090\n"
+        return -1, ""
+
+    monkeypatch.setattr(setup_mod, "_run_cmd", fake_run_cmd)
+    import platform as _p
+    if sys.platform == "darwin" and _p.machine() == "arm64":
+        pytest.skip("apple-silicon branch returns before nvidia-smi")
+    info = setup_mod._detect_gpu()
+    assert info["vendor"] == "nvidia"
+    assert any("driver" in n.lower() for n in info["notes"]) is flagged
+
+
+def test_preflight_amd_flags_warn_when_no_rocm_torch(monkeypatch):
     """AMD GPU + torch without HIP → warn with ROCm install instructions."""
+    _cpu_torch(monkeypatch)
     import platform as _p
     if sys.platform == "darwin" and _p.machine() == "arm64":
         pytest.skip("apple-silicon branch returns before rocm-smi")
@@ -244,6 +293,209 @@ def test_preflight_amd_flags_warn_when_no_rocm_torch():
     # The bundled CUDA torch has no .version.hip → must be flagged
     if info["backend"] != "rocm":
         assert any("rocm" in n.lower() for n in info["notes"])
+
+
+@pytest.mark.parametrize("platform_, expect", [
+    ("win32", "audio.cpp"),
+    ("linux", "OMNIVOICE_TORCH_VARIANT=rocm"),
+])
+def test_preflight_sees_a_radeon_without_rocm_smi(monkeypatch, platform_, expect):
+    """Windows ships no rocm-smi: the old probe reported "No compatible GPU" for
+    an RX 9070 XT. The OS adapter inventory must still find it, and the advice
+    must name an option that exists on THAT OS."""
+    import platform as _p
+    if sys.platform == "darwin" and _p.machine() == "arm64":
+        pytest.skip("apple-silicon branch returns before the AMD probe")
+    from core import gpu_inventory
+    from api.routers.setup import wizard as setup_mod
+    from types import SimpleNamespace
+
+    _cpu_torch(monkeypatch)
+    monkeypatch.setattr(setup_mod, "_run_cmd", lambda args, timeout=2.0: (-1, ""))
+    monkeypatch.setattr(
+        gpu_inventory, "detect_host_gpus",
+        lambda: (gpu_inventory.HostGPU("amd", "AMD Radeon RX 9070 XT", 16.0),),
+    )
+    monkeypatch.setattr(setup_mod.sys, "platform", platform_)
+    cuda_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        version=SimpleNamespace(hip=None, cuda="12.8"),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+    )
+    with patch.dict("sys.modules", {"torch": cuda_torch}):
+        info = setup_mod._detect_gpu()
+
+    assert info["vendor"] == "amd"
+    assert info["device_name"] == "AMD Radeon RX 9070 XT"
+    assert info["available"] is False
+    note = " ".join(info["notes"])
+    assert expect in note
+    assert "rocm6.1" not in note  # the old, wrong advice
+
+
+def _gpu_check(monkeypatch, tmp_path, info):
+    """The preflight GPU row for a given ``_detect_gpu()`` result."""
+    from types import SimpleNamespace
+
+    from api.routers.setup import wizard
+    from services import media_tools
+
+    monkeypatch.setattr(wizard.sys, "platform", "linux")
+    monkeypatch.setattr(wizard._platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(wizard, "_ram_gb", lambda: 32)
+    monkeypatch.setattr(wizard, "_disk_free_gb", lambda _: 100)
+    monkeypatch.setattr(wizard, "hf_cache_dir", lambda: str(tmp_path / "hf"))
+    monkeypatch.setattr(wizard, "_network_check", lambda: {
+        "id": "network", "label": "Network", "status": "pass", "detail": "Test", "fix": None,
+    })
+    monkeypatch.setattr(wizard, "_detect_gpu", lambda: info)
+    monkeypatch.setattr(media_tools, "summary", lambda **_: {"ready": True})
+    monkeypatch.setitem(sys.modules, "services.tts_backend", SimpleNamespace(gpu_routing_verdict=lambda: {
+        "engine": "omnivoice", "routing_status": "cpu_only",
+        "effective_device": "cpu", "host_family": "cpu",
+    }))
+    return next(c for c in wizard.preflight()["checks"] if c["id"] == "gpu")
+
+
+def _nvidia_info(**extra):
+    return {
+        "vendor": "nvidia", "driver": "610.88", "device_name": "NVIDIA GeForce RTX 4090",
+        "backend": "cpu", "available": False, "notes": [], **extra,
+    }
+
+
+@pytest.mark.parametrize("info, says, never", [
+    # CPU-only PyTorch next to a current driver: the old advice said update it.
+    (_nvidia_info(torch_build="cpu", driver_meets_floor=True),
+     "OMNIVOICE_TORCH_VARIANT=cuda", "Update NVIDIA drivers"),
+    # A ROCm build cannot drive an NVIDIA card either.
+    (_nvidia_info(torch_build="rocm", driver_meets_floor=True),
+     "OMNIVOICE_TORCH_VARIANT=cuda", "Update NVIDIA drivers"),
+    # CUDA build and a current driver that still cannot reach the GPU.
+    (_nvidia_info(torch_build="cuda", driver_meets_floor=True),
+     "meets the minimum", "Update NVIDIA drivers"),
+    # A driver below the floor keeps the driver advice, whatever the build.
+    (_nvidia_info(torch_build="cpu", driver="520.61", driver_meets_floor=False),
+     "Update NVIDIA drivers", "OMNIVOICE_TORCH_VARIANT"),
+    # An unreadable driver version was never checked: never claim it qualifies.
+    (_nvidia_info(torch_build="cuda", driver="N/A", driver_meets_floor=False),
+     "Update NVIDIA drivers", "meets the minimum"),
+    # PyTorch did not import and the driver qualifies: repair, never "update".
+    (_nvidia_info(driver_meets_floor=True), "PyTorch could not be loaded",
+     "Update NVIDIA drivers"),
+    # PyTorch did not import and the driver was not checked: driver advice stays.
+    (_nvidia_info(), "Update NVIDIA drivers", "OMNIVOICE_TORCH_VARIANT"),
+])
+def test_preflight_nvidia_advice_matches_the_cause(monkeypatch, tmp_path, info, says, never):
+    check = _gpu_check(monkeypatch, tmp_path, info)
+    assert check["status"] == "warn"
+    assert says in check["fix"]
+    assert never not in check["fix"]
+
+
+def test_preflight_names_the_rocm_build_on_an_nvidia_host(monkeypatch, tmp_path):
+    check = _gpu_check(
+        monkeypatch, tmp_path, _nvidia_info(torch_build="rocm", driver_meets_floor=True)
+    )
+    assert "ROCm build of PyTorch" in check["detail"]
+    assert "CPU-only" not in check["detail"]
+
+
+@pytest.mark.parametrize("hip, build", [(None, "cpu"), ("6.1", "rocm")])
+def test_detect_gpu_records_the_build_next_to_a_current_driver(monkeypatch, hip, build):
+    import platform as _p
+    if sys.platform == "darwin" and _p.machine() == "arm64":
+        pytest.skip("apple-silicon branch returns before nvidia-smi")
+    from types import SimpleNamespace
+
+    from api.routers.setup import wizard as setup_mod
+
+    monkeypatch.setattr(
+        setup_mod, "_run_cmd",
+        lambda args, timeout=2.0: (0, "610.88, NVIDIA GeForce RTX 4090\n")
+        if args and args[0] == "nvidia-smi" else (-1, ""),
+    )
+    torch_mod = SimpleNamespace(
+        # True as a ROCm build reports for a second, AMD card.
+        cuda=SimpleNamespace(is_available=lambda: True),
+        version=SimpleNamespace(hip=hip, cuda=None),
+    )
+    with patch.dict("sys.modules", {"torch": torch_mod}):
+        info = setup_mod._detect_gpu()
+
+    assert info["torch_build"] == build
+    assert info["available"] is False
+    assert info["driver_meets_floor"] is True
+
+
+def _radeon_preflight(monkeypatch, platform_, torch_mod):
+    from api.routers.setup import wizard as setup_mod
+    from core import gpu_inventory
+
+    monkeypatch.setattr(setup_mod._platform, "machine", lambda: "x86_64")
+
+    monkeypatch.setattr(setup_mod, "_run_cmd", lambda args, timeout=2.0: (-1, ""))
+    monkeypatch.setattr(
+        gpu_inventory, "detect_host_gpus",
+        lambda: (gpu_inventory.HostGPU("amd", "AMD Radeon RX 9070 XT", 16.0),),
+    )
+    monkeypatch.setattr(setup_mod.sys, "platform", platform_)
+    with patch.dict("sys.modules", {"torch": torch_mod}):
+        return setup_mod._detect_gpu()
+
+
+@pytest.mark.parametrize("platform_", ["win32", "linux"])
+def test_preflight_names_the_cpu_build_and_the_rocm_opt_in(monkeypatch, platform_):
+    """#3418: with no NVIDIA driver the desktop installer picks the CPU build,
+    and on Windows the note said no ROCm build exists for Windows at all, so an
+    RX 9070 owner was told there was nothing to do. Both OSes now have an
+    opt-in ROCm setup; the note must name the build actually installed and it."""
+    from types import SimpleNamespace
+
+    cpu_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        version=SimpleNamespace(hip=None, cuda=None),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+    )
+    info = _radeon_preflight(monkeypatch, platform_, cpu_torch)
+    note = " ".join(info["notes"])
+    assert "CPU-only build" in note and "CUDA" not in note
+    assert "OMNIVOICE_TORCH_VARIANT=rocm" in note
+    assert "no ROCm build" not in note
+    if platform_ == "win32":
+        assert "docs/install/windows-rocm.md" in note
+
+
+def test_preflight_rocm_build_without_kernels_for_the_card_is_not_ready(monkeypatch, tmp_path):
+    """A ROCm wheel that predates gfx12 enumerates an RX 9070 XT, but the loader
+    runs on the CPU: the summary must not say "ROCm ready"."""
+    from types import SimpleNamespace
+
+    rocm_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            get_device_properties=lambda i=0: SimpleNamespace(gcnArchName="gfx1201"),
+            get_arch_list=lambda: ["gfx1030", "gfx1100"],
+        ),
+        version=SimpleNamespace(hip="6.2", cuda=None),
+    )
+    monkeypatch.delenv("HSA_OVERRIDE_GFX_VERSION", raising=False)
+    info = _radeon_preflight(monkeypatch, "linux", rocm_torch)
+    assert info["backend"] == "rocm"
+    assert info["kernels_missing"] == "gfx1201"
+
+    check = _gpu_check(monkeypatch, tmp_path, info)
+    assert check["status"] == "warn"
+    assert "no kernels" in check["detail"]
+
+
+def test_preflight_working_rocm_passes(monkeypatch, tmp_path):
+    check = _gpu_check(monkeypatch, tmp_path, {
+        "vendor": "amd", "driver": None, "device_name": "AMD Radeon RX 9070 XT",
+        "backend": "rocm", "available": True, "notes": [],
+    })
+    assert check["status"] == "pass"
+    assert "ROCm ready" in check["detail"]
 
 
 # ── Docker / container GPU fallback ──────────────────────────────────────
@@ -486,3 +738,47 @@ def client_factory():
     ``patch()`` context managers."""
     from main import app
     return TestClient(app)
+
+
+@pytest.mark.parametrize("vendor,available,expected", [
+    ("none", False, "warn"),
+    ("nvidia", False, "warn"),
+    ("nvidia", True, "pass"),
+])
+def test_optional_gpu_never_blocks_cpu_setup(monkeypatch, tmp_path, vendor, available, expected):
+    from api.routers.setup import wizard
+    from services import media_tools
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(wizard.sys, "platform", "linux")
+    monkeypatch.setattr(wizard._platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(wizard, "_ram_gb", lambda: 32)
+    monkeypatch.setattr(wizard, "_disk_free_gb", lambda _: 100)
+    monkeypatch.setattr(wizard, "hf_cache_dir", lambda: str(tmp_path / "hf"))
+    monkeypatch.setattr(wizard, "_network_check", lambda: {
+        "id": "network", "label": "Network", "status": "pass", "detail": "Test", "fix": None,
+    })
+    monkeypatch.setattr(wizard, "_detect_gpu", lambda: {
+        "vendor": vendor, "available": available, "backend": "cuda" if available else "cpu",
+        "driver": "test", "device_name": "Test device", "notes": [],
+    })
+    monkeypatch.setattr(media_tools, "summary", lambda **_: {"ready": True})
+    monkeypatch.setitem(sys.modules, "services.tts_backend", SimpleNamespace(gpu_routing_verdict=lambda: {
+        "engine": "omnivoice", "routing_status": "accelerated" if available else "cpu_only",
+        "effective_device": "cuda" if available else "cpu", "host_family": "cuda" if available else "cpu",
+    }))
+    result = wizard.preflight()
+    gpu = next(check for check in result["checks"] if check["id"] == "gpu")
+    assert gpu["status"] == expected
+    assert result["ok"] is True
+    if vendor == "nvidia" and not available:
+        assert "CPU-only" in gpu["fix"]
+        assert "GPU-only engines remain unavailable" in gpu["fix"]
+
+
+def test_network_probe_default_timeout_is_eight_seconds():
+    import inspect
+
+    from api.routers.setup import wizard
+
+    assert inspect.signature(wizard._probe_network).parameters["timeout"].default == 8.0

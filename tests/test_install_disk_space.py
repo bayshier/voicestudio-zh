@@ -34,21 +34,21 @@ def test_rejects_when_download_exceeds_free_space(models_mod, monkeypatch):
     assert msg is not None
     assert "50.0 GB" in msg          # needs X
     assert "20.0 GB" in msg          # have Z
-    assert f"{models_mod.MIN_FREE_GB} GB" in msg  # headroom named
+    assert f"{models_mod.INSTALL_HEADROOM_GB} GB" in msg  # headroom named
     assert "/fake/cache" in msg      # where
 
 
 def test_rejects_when_download_plus_headroom_exceeds_free(models_mod, monkeypatch):
-    # Fits the raw bytes but NOT the MIN_FREE_GB headroom on top → still rejected,
+    # Fits the raw bytes but NOT the INSTALL_HEADROOM_GB headroom on top → still rejected,
     # so "Install all" can't fill the disk to the brim.
-    monkeypatch.setattr(models_mod, "disk_free_bytes", lambda *a, **k: 12 * _GIB)
-    msg = models_mod.disk_space_error(5 * _GIB)  # 5 + 10 headroom = 15 > 12 free
+    monkeypatch.setattr(models_mod, "disk_free_bytes", lambda *a, **k: 6 * _GIB)
+    msg = models_mod.disk_space_error(5 * _GIB)  # 5 + 2 headroom = 7 > 6 free
     assert msg is not None
     assert "5.0 GB" in msg
 
 
 def test_allows_when_enough_space(models_mod, monkeypatch):
-    # 5 GB download + 10 GB headroom = 15 GB required, 100 GB free → proceeds.
+    # 5 GB download + 2 GB headroom = 7 GB required, 100 GB free → proceeds.
     monkeypatch.setattr(models_mod, "disk_free_bytes", lambda *a, **k: 100 * _GIB)
     assert models_mod.disk_space_error(5 * _GIB) is None
 
@@ -135,6 +135,7 @@ def test_install_preflight_download_and_repair_marker_share_revision(models_mod,
     expected = hf_revisions.revision_for(repo_id)
     calls = []
     remembered = []
+    reconciled = []
 
     def fake_snapshot(**kwargs):
         calls.append(kwargs)
@@ -149,6 +150,14 @@ def test_install_preflight_download_and_repair_marker_share_revision(models_mod,
     monkeypatch.setattr(download, "_segmented_enabled", lambda: False)
     monkeypatch.setattr(download, "_validate_snapshot_has_weights", lambda *_a: None)
     monkeypatch.setattr(hf_revisions, "remember_revision", lambda *args: remembered.append(args))
+    # These fakes use no real cache; completeness verification has its own tests.
+    monkeypatch.setattr(hf_revisions, "settle_install_pending", lambda *a, **k: "cleared")
+    from services import performance_profiles
+    monkeypatch.setattr(
+        performance_profiles,
+        "reconcile_active_profile",
+        lambda: reconciled.append(True) or {},
+    )
 
     async def run_install():
         await download.install_model(download.InstallModelRequest(repo_id=repo_id))
@@ -162,3 +171,68 @@ def test_install_preflight_download_and_repair_marker_share_revision(models_mod,
     assert calls[0]["dry_run"] is True
     assert "dry_run" not in calls[1]
     assert remembered and remembered[0][0:2] == (repo_id, expected)
+    assert reconciled == [True]
+
+
+def test_install_honors_catalog_allow_patterns(models_mod, monkeypatch, tmp_path):
+    """A multi-package repo downloads only the model variant shown in its row."""
+    download = importlib.import_module("api.routers.setup.download")
+    import asyncio
+    import huggingface_hub
+    from services import hf_revisions
+
+    repo_id = "audio-cpp/audio.cpp-gguf"
+    spec = next(m for m in download.KNOWN_MODELS if m["repo_id"] == repo_id)
+    expected_patterns = spec["allow_patterns"]
+    calls = []
+
+    def fake_snapshot(**kwargs):
+        calls.append(kwargs)
+        return [] if kwargs.get("dry_run") else str(tmp_path)
+
+    def segmented_must_not_run(*_args, **_kwargs):
+        raise AssertionError("filtered model installs must skip whole-repo segmented download")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
+    monkeypatch.setattr(download, "compute_plan", lambda _plan: {
+        "total_bytes": 1, "cached_bytes": 0, "to_download_bytes": 1,
+        "n_files": 1, "n_cached": 0,
+    })
+    monkeypatch.setattr(download, "disk_space_error", lambda *_a, **_k: None)
+    monkeypatch.setattr(download, "_segmented_enabled", lambda: True)
+    monkeypatch.setattr(download, "_xet_active", lambda: False)
+    monkeypatch.setattr(download, "_segmented_snapshot", segmented_must_not_run)
+    monkeypatch.setattr(download, "_validate_snapshot_has_weights", lambda *_a: None)
+    monkeypatch.setattr(hf_revisions, "remember_revision", lambda *_args: None)
+    # These fakes use no real cache; completeness verification has its own tests.
+    monkeypatch.setattr(hf_revisions, "settle_install_pending", lambda *a, **k: "cleared")
+
+    async def run_install():
+        await download.install_model(download.InstallModelRequest(repo_id=repo_id))
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(run_install())
+
+    assert len(calls) == 2
+    assert all(call["allow_patterns"] == expected_patterns for call in calls)
+    assert calls[0]["dry_run"] is True
+    assert "dry_run" not in calls[1]
+
+
+def test_catalogue_reports_the_headroom_the_install_guard_enforces(models_mod, monkeypatch):
+    # The UI warns with the same rule as disk_space_error and names the
+    # headroom, instead of "needs 4.8 GB but only 10.2 GB is free" (#2597).
+    models_mod.invalidate_cache()
+    try:
+        out = models_mod.list_models()
+    finally:
+        models_mod.invalidate_cache()
+    assert out["disk_headroom_gb"] == models_mod.INSTALL_HEADROOM_GB
+
+
+def test_small_model_fits_on_a_nearly_full_disk(models_mod, monkeypatch):
+    # 3.9 GB free is enough for a 1 GB model; the old 10 GB headroom refused it.
+    monkeypatch.setattr(models_mod, "disk_free_bytes", lambda *a, **k: int(3.9 * _GIB))
+    assert models_mod.disk_space_error(1 * _GIB) is None

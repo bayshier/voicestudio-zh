@@ -7,21 +7,23 @@ __pycache__/
 *.so
 *.egg
 *.egg-info/
-.venv/
+.venv
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 dist/
 build/
+.playwright-mcp
 
 # ─────────────────────────────────────────────────────────────────────────
-#  Node / Turborepo / Tauri
+#  Node / Tauri
 # ─────────────────────────────────────────────────────────────────────────
 node_modules/
 node_modules
-.turbo/
 bun.lockb
-frontend/src-tauri/target/
+frontend/src-tauri/
+electron/.tmp-native-target/
+native/**/target*/
 
 # ─────────────────────────────────────────────────────────────────────────
 #  Secrets & env
@@ -29,6 +31,7 @@ frontend/src-tauri/target/
 .env
 .env.local
 .env.*.local
+**/supermetry-app.generated.json
 
 # ─────────────────────────────────────────────────────────────────────────
 #  OS junk
@@ -55,6 +58,7 @@ memxt.db-wal
 !.claude/agents/**
 /.cache*
 /.tmp/
+/.tmp-*
 
 # ─────────────────────────────────────────────────────────────────────────
 #  Research clones — upstream repos used as reference, not shipped
@@ -116,11 +120,15 @@ examples/data*
 examples/download*
 examples/exp*/
 omnivoice.zip
-frontend/src-tauri/binaries/ffmpeg
 
 # cuDNN 8 compat libs (auto-installed by scripts/setup_cudnn.py)
 cudnn8_compat/
 test-results/
+# Local benchmark output (scripts/bench/bench.py)
+bench-results/
+
+# Nix build symlinks
+/result
 
 # Research repos (local only)
 research/
@@ -170,3 +178,28 @@ bin/omnivoice-tts-linux-aarch64
 # committed (they ship with the app); the per-language source WAVs are just the
 # inputs scripts/render_dub_demo_audio.py hands to scripts/build_dub_demo.sh.
 backend/assets/samples/demo/dubbing/*.src.wav
+
+# Stray sqlite session artifacts (`<db-path>.ses`). An in-memory DB yields the
+# literal name `:memory:.ses`, and a path containing `:` cannot be checked out
+# on Windows at all — committing one fails every Windows CI job at the git
+# checkout step, before a single test runs. Guarded by
+# tests/test_no_windows_hostile_paths.py.
+*.ses
+
+# Generated Windows MSI diagnostic logs and installer payloads
+/wix-diagnostic-artifacts/
+
+# Local working copies kept out of the repo: the vssaas account/sync contract
+# handoff (canonical in vssaas) and Microsoft Store listing text drafts.
+/account_login/
+/store-*-en.txt
+
+# Local Windows GGML/Vulkan runtime DLLs built beside the TTS executable.
+/bin/ggml-*.dll
+/bin/ggml.dll
+/bin/msvcp140*.dll
+/bin/vcomp140.dll
+/bin/vcruntime140*.dll
+
+# Per-user Visual Studio Code workspace settings.
+/.vscode/settings.json

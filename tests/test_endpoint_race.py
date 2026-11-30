@@ -103,6 +103,66 @@ def test_probe_allows_only_shipped_https_origins(er, endpoint):
     assert er._is_allowed_probe_endpoint(endpoint) is True
 
 
+@pytest.mark.parametrize("name", ["ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"])
+def test_classify_httpx_probe_timeout(er, name):
+    import httpx
+    assert er._classify_probe_error(getattr(httpx, name)("probe timed out")) == "timeout"
+
+
+@pytest.mark.parametrize("link", ["__cause__", "__context__", "reason"])
+@pytest.mark.parametrize("failure", ["dns", "tls", "refused"])
+def test_classify_httpx_probe_transport_chain(er, link, failure):
+    import httpx
+    import socket
+    import ssl
+    leaf = {
+        "dns": socket.gaierror(-2, "name not known"),
+        "tls": ssl.SSLError("certificate verification failed"),
+        "refused": ConnectionRefusedError("connection refused"),
+    }[failure]
+    middle = RuntimeError("transport wrapper")
+    setattr(middle, link, leaf)
+    error = httpx.ConnectError("connection failed")
+    error.__cause__ = middle
+    assert er._classify_probe_error(error) == failure
+
+
+@pytest.mark.parametrize("failure", ["dns", "tls", "refused", "timeout"])
+def test_classify_stdlib_probe_reason_still_supported(er, failure):
+    import socket
+    import ssl
+    import urllib.error
+    reason = {
+        "dns": socket.gaierror(-2, "name not known"),
+        "tls": ssl.SSLError("certificate verification failed"),
+        "refused": ConnectionRefusedError("connection refused"),
+        "timeout": TimeoutError("timed out"),
+    }[failure]
+    assert er._classify_probe_error(urllib.error.URLError(reason)) == failure
+
+
+@pytest.mark.parametrize("with_reason", [False, True])
+def test_classify_probe_error_chain_cycles(er, with_reason):
+    import httpx
+    import ssl
+    error = httpx.ConnectError("connection failed")
+    middle = RuntimeError("transport wrapper")
+    error.__cause__ = error
+    error.__context__ = middle
+    middle.__cause__ = error
+    if with_reason:
+        middle.reason = ssl.SSLError("certificate verification failed")
+    assert er._classify_probe_error(error) == ("tls" if with_reason else "unreachable")
+
+
+def test_old_root_probe_decision_is_revalidated(er):
+    from core import prefs
+    prefs.set_("hf_endpoint_auto", {"endpoint": er.COMMUNITY_MIRROR,
+                                  "reachable": True, "checked_at": time.time()})
+    assert er.cached_decision() is None
+    assert er.effective_endpoint() is None
+
+
 # ── Decision policy matrix ──────────────────────────────────────────────────
 
 def test_both_reachable_similar_latency_prefers_canonical(er):
@@ -270,16 +330,16 @@ def test_decision_persists_via_prefs(er, monkeypatch):
     monkeypatch.setattr(er, "probe_endpoint", prober)
     er.ensure_decision()
     from core import prefs
-    stored = prefs.get("hf_endpoint_auto")
+    stored = prefs.get(er._DECISION_PREF)
     assert stored["endpoint"] == er.COMMUNITY_MIRROR
     assert er.cached_decision() == stored
 
 
 def test_cached_decision_rejects_malformed(er):
     from core import prefs
-    prefs.set_("hf_endpoint_auto", {"garbage": True})
+    prefs.set_(er._DECISION_PREF, {"garbage": True})
     assert er.cached_decision() is None
-    prefs.set_("hf_endpoint_auto", "not-a-dict")
+    prefs.set_(er._DECISION_PREF, "not-a-dict")
     assert er.cached_decision() is None
 
 
@@ -388,3 +448,133 @@ def test_download_endpoint_explicit_env_wins(er, monkeypatch):
     })
     monkeypatch.setenv("HF_ENDPOINT", "https://custom.example")
     assert _download_endpoint() == "https://custom.example"
+
+
+def test_probe_defaults_allow_eight_seconds():
+    # Read the declared defaults from source: other tests in this module swap
+    # the probe functions for fakes, so the live objects can't be trusted.
+    import ast
+    import inspect
+
+    from services import endpoint_race
+
+    assert endpoint_race.PROBE_TIMEOUT_S == 8.0
+    tree = ast.parse(inspect.getsource(endpoint_race))
+    defaults = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in ("probe_endpoint", "throughput_probe"):
+            defaults[node.name] = ast.unparse(node.args.defaults[-1])
+    assert defaults == {"probe_endpoint": "PROBE_TIMEOUT_S", "throughput_probe": "PROBE_TIMEOUT_S"}
+
+
+# ── Process-wide default for model loads (#4503) ────────────────────────────
+
+@pytest.fixture
+def clean_env(monkeypatch, er):
+    """Undo every process-wide value the code under test sets."""
+    for name in ("HF_ENDPOINT", "OMNIVOICE_HF_ENDPOINT_AUTO", "HF_HUB_DISABLE_IMPLICIT_TOKEN"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    from huggingface_hub import constants
+
+    for name in ("ENDPOINT", "HUGGINGFACE_CO_URL_TEMPLATE", "HF_HUB_DISABLE_IMPLICIT_TOKEN"):
+        monkeypatch.setattr(constants, name, getattr(constants, name))
+    monkeypatch.setattr(er, "_process_sync", False)
+    return constants
+
+
+def _mirror_decision(er):
+    prober = make_prober(er, {er.CANONICAL_ENDPOINT: None, er.COMMUNITY_MIRROR: 200})
+    return er.ensure_decision(force=True, prober=prober, throughput_prober=_NO_THROUGHPUT)
+
+
+def test_remembered_mirror_becomes_the_load_default_and_stays_automatic(er, clean_env):
+    """Loads read HF_ENDPOINT at import; the automatic pick must reach them
+    without turning into an explicit choice."""
+    assert _mirror_decision(er)["endpoint"] == er.COMMUNITY_MIRROR
+    assert er.apply_process_default() == er.COMMUNITY_MIRROR
+    assert os.environ["HF_ENDPOINT"] == er.COMMUNITY_MIRROR
+    assert er.mode() == "auto"
+    assert er.explicit_endpoint() == ""
+    assert er.explicit_mirror() == ""
+
+
+def test_an_explicit_endpoint_is_never_replaced(er, clean_env, monkeypatch):
+    _mirror_decision(er)
+    monkeypatch.setenv("HF_ENDPOINT", "https://huggingface.co")
+    assert er.apply_process_default() is None
+    assert os.environ["HF_ENDPOINT"] == "https://huggingface.co"
+    assert er.mode() == "manual"
+
+
+def test_canonical_pick_sets_nothing_and_clears_an_inherited_auto_value(er, clean_env, monkeypatch):
+    """A child that inherited an old automatic value follows the current pick."""
+    prober = make_prober(er, {er.CANONICAL_ENDPOINT: 50, er.COMMUNITY_MIRROR: 60})
+    er.ensure_decision(force=True, prober=prober, throughput_prober=_NO_THROUGHPUT)
+    monkeypatch.setenv("HF_ENDPOINT", er.COMMUNITY_MIRROR)
+    monkeypatch.setenv(er.AUTO_PROCESS_ENV, er.COMMUNITY_MIRROR)
+    assert er.apply_process_default() is None
+    assert "HF_ENDPOINT" not in os.environ
+    assert er.AUTO_PROCESS_ENV not in os.environ
+
+
+def test_no_decision_yet_leaves_the_library_default(er, clean_env):
+    assert er.apply_process_default() is None
+    assert "HF_ENDPOINT" not in os.environ
+
+
+def test_backend_applies_the_pick_before_huggingface_hub_is_imported():
+    """huggingface_hub fixes its endpoint at import, so the order matters."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(root, "backend", "main.py"), encoding="utf-8").read()
+    applied = source.index("_apply_auto_hf_endpoint()")
+    assert applied < source.index("_apply_hf_token_policy()")
+    for marker in ("import huggingface_hub", "from huggingface_hub", "import transformers", "from transformers"):
+        if marker in source:
+            assert applied < source.index(marker), marker
+
+
+def test_a_first_run_pick_reaches_this_process_loads(er, clean_env):
+    """Setup picks the mirror after the backend started; the same session's
+    loads must use it without a restart (#4503 review)."""
+    constants = clean_env
+    constants.ENDPOINT = er.CANONICAL_ENDPOINT
+    constants.HUGGINGFACE_CO_URL_TEMPLATE = er.CANONICAL_ENDPOINT + "/{repo_id}/resolve/{revision}/{filename}"
+    assert er.apply_process_default() is None  # nothing decided yet
+    _mirror_decision(er)
+    from huggingface_hub import hf_hub_url
+
+    assert os.environ["HF_ENDPOINT"] == er.COMMUNITY_MIRROR
+    assert constants.ENDPOINT == er.COMMUNITY_MIRROR
+    assert hf_hub_url("k2-fsa/OmniVoice", "config.json").startswith(er.COMMUNITY_MIRROR + "/")
+    assert constants.HF_HUB_DISABLE_IMPLICIT_TOKEN is True  # a mirror never gets the token
+    assert er.mode() == "auto"
+
+    prober = make_prober(er, {er.CANONICAL_ENDPOINT: 50, er.COMMUNITY_MIRROR: 60})
+    er.ensure_decision(force=True, prober=prober, throughput_prober=_NO_THROUGHPUT)
+    assert "HF_ENDPOINT" not in os.environ
+    assert constants.ENDPOINT == er.CANONICAL_ENDPOINT
+    assert hf_hub_url("k2-fsa/OmniVoice", "config.json").startswith(er.CANONICAL_ENDPOINT + "/")
+
+
+def test_decisions_leave_the_process_alone_until_the_backend_opts_in(er, clean_env):
+    _mirror_decision(er)
+    assert "HF_ENDPOINT" not in os.environ
+
+
+def test_returning_to_the_official_endpoint_never_reenables_implicit_tokens(er, clean_env):
+    """A load still running against the mirror must not pick up the cached
+    token; engine processes started afterwards inherit the restored env."""
+    constants = clean_env
+    constants.ENDPOINT = er.CANONICAL_ENDPOINT
+    constants.HUGGINGFACE_CO_URL_TEMPLATE = er.CANONICAL_ENDPOINT + "/{repo_id}/resolve/{revision}/{filename}"
+    constants.HF_HUB_DISABLE_IMPLICIT_TOKEN = False
+    er.apply_process_default()
+    _mirror_decision(er)
+    assert constants.HF_HUB_DISABLE_IMPLICIT_TOKEN is True
+    assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+    prober = make_prober(er, {er.CANONICAL_ENDPOINT: 50, er.COMMUNITY_MIRROR: 60})
+    er.ensure_decision(force=True, prober=prober, throughput_prober=_NO_THROUGHPUT)
+    assert constants.ENDPOINT == er.CANONICAL_ENDPOINT
+    assert constants.HF_HUB_DISABLE_IMPLICIT_TOKEN is True
+    assert "HF_HUB_DISABLE_IMPLICIT_TOKEN" not in os.environ

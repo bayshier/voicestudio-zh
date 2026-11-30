@@ -242,6 +242,39 @@ def test_create_normalizes_language_to_prefix(client):
     assert r.json()["language"] == "en"
 
 
+def test_language_scope_saved_as_language_id(client):
+    """#2542: names resolve through the bundled map and 3-letter ids survive."""
+    def saved(language):
+        return client.post(
+            "/pronunciation", json={"term": "x", "replacement": "y", "language": language}
+        ).json()["language"]
+
+    assert saved("Spanish") == "es"
+    assert saved("kbt") == "kbt"
+    assert saved("es_MX") == "es"
+    assert saved("Auto") == "*"
+    eid = client.post("/pronunciation", json={"term": "z", "replacement": "w"}).json()["id"]
+    assert client.put(f"/pronunciation/{eid}", json={"language": "Estonian"}).json()["language"] == "et"
+    imported = client.post("/pronunciation/import", json={"replace": True, "entries": [
+        {"term": "GIF", "replacement": "jiff", "language": "Spanish"},
+    ]})
+    assert imported.status_code == 200
+    assert client.get("/pronunciation/export").json()["entries"][0]["language"] == "es"
+
+
+def test_dry_run_matches_picker_names_not_shared_prefixes(client):
+    client.post("/pronunciation", json={"term": "GIF", "replacement": "jiff", "language": "es"})
+
+    def spoken(language):
+        return client.post(
+            "/pronunciation/test", json={"text": "GIF", "language": language}
+        ).json()["substituted"]
+
+    assert spoken("es") == "jiff"
+    assert spoken("Spanish") == "jiff"
+    assert spoken("Estonian") == "GIF"
+
+
 def test_ipa_validation_rejects_bracket_garbage(client):
     r = client.post("/pronunciation", json={"term": "x", "replacement": "[bad]", "type": "ipa"})
     assert r.status_code == 400
@@ -278,6 +311,44 @@ def test_import_export_roundtrip(client):
     assert client.get("/pronunciation/export").json()["entries"] == []
 
 
+def test_duplicate_precedence_survives_backup_restore(client, monkeypatch):
+    """#2552: one import stamps every row with the same created_at, so the
+    random id must not decide which duplicate wins. Ids are forced to sort in
+    reverse of insertion, which is one ordering a random draw can produce."""
+    import itertools
+    import types
+
+    import api.routers.pronunciation as router
+
+    countdown = itertools.count(999_999, -1)
+    monkeypatch.setattr(router, "uuid", types.SimpleNamespace(
+        uuid4=lambda: f"{next(countdown):012d}"))
+    entries = [
+        {"term": "GIF", "replacement": "first"},
+        {"term": "gif", "replacement": "last"},
+        {"term": "SQL", "replacement": "sequel", "language": "en"},
+        {"term": "SQL", "replacement": "ess-cue-ell", "language": "en"},
+    ]
+    client.post("/pronunciation/import", json={"entries": entries, "replace": True})
+
+    def spoken():
+        return client.post(
+            "/pronunciation/test", json={"text": "GIF SQL", "language": "en"}
+        ).json()["substituted"]
+
+    assert spoken() == "last ess-cue-ell"
+    listed = [e["replacement"] for e in client.get("/pronunciation").json()]
+    assert listed == ["first", "last", "sequel", "ess-cue-ell"]
+    from services.pronunciation import apply_pronunciation, load_entries_from_db
+    assert apply_pronunciation("GIF SQL", load_entries_from_db(), "en") == spoken()
+
+    for _ in range(2):
+        backup = client.get("/pronunciation/export").json()["entries"]
+        assert [e["replacement"] for e in backup] == listed
+        client.post("/pronunciation/import", json={"entries": backup, "replace": True})
+        assert spoken() == "last ess-cue-ell"
+
+
 def test_saved_entry_transforms_generate_text(client):
     """The load-bearing assertion: a saved dictionary entry changes the exact
     text the generate path feeds the model. We call the same transform the route
@@ -286,3 +357,52 @@ def test_saved_entry_transforms_generate_text(client):
     from services.pronunciation import apply_pronunciation, load_entries_from_db
     rows = load_entries_from_db()
     assert apply_pronunciation("show me a GIF", rows, "en") == "show me a jiff"
+
+
+def test_pls_lexicons_import_and_export(client):
+    """A PLS lexicon from another speech service becomes dictionary entries,
+    and the dictionary exports back as PLS."""
+    lexicon = (
+        '<lexicon version="1.0" xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" '
+        'alphabet="ipa" xml:lang="en-US">'
+        "<lexeme><grapheme>GIF</grapheme><phoneme alphabet=\"x-cmu\">JH IH1 F</phoneme></lexeme>"
+        "<lexeme><grapheme>bad</grapheme><phoneme>[bad]</phoneme></lexeme>"
+        "<lexeme><grapheme>UN</grapheme><alias>United Nations</alias></lexeme>"
+        "</lexicon>"
+    )
+    parsed = client.post("/pronunciation/parse-pls", json={"text": lexicon})
+    assert parsed.status_code == 200, parsed.text
+    body = parsed.json()
+    assert body["skipped"] == 1  # the bracketed IPA the dictionary would reject
+    assert [(e["term"], e["type"], e["language"]) for e in body["entries"]] == [
+        ("GIF", "cmu", "en"), ("UN", "respelling", "en"),
+    ]
+    assert client.post("/pronunciation/import", json={"entries": body["entries"]}).status_code == 200
+
+    exported = client.get("/pronunciation/export", params={"format": "pls"})
+    assert exported.status_code == 200
+    assert exported.headers["content-type"].startswith("application/pls+xml")
+    assert 'xml:lang="en"' in exported.text
+    assert "<alias>United Nations</alias>" in exported.text
+    assert '<phoneme alphabet="x-cmu">JH IH1 F</phoneme>' in exported.text
+
+    refused = client.post("/pronunciation/parse-pls", json={"text": "<!DOCTYPE x><lexicon/>"})
+    assert refused.status_code == 400
+
+
+def test_pls_export_refuses_to_merge_languages(client):
+    """One lexicon has one xml:lang: entries for several languages would all
+    come back under one scope, so the export says to use JSON instead."""
+    client.post("/pronunciation", json={"term": "GIF", "replacement": "jiff", "language": "en"})
+    assert client.get("/pronunciation/export", params={"format": "pls"}).status_code == 200
+    client.post("/pronunciation", json={"term": "NASA", "replacement": "nasa", "language": "*"})
+    refused = client.get("/pronunciation/export", params={"format": "pls"})
+    assert refused.status_code == 400
+    assert "JSON" in refused.json()["detail"]
+
+
+def test_pls_export_explains_a_character_xml_cannot_hold(client):
+    client.post("/pronunciation", json={"term": "beep", "replacement": "be\x01ep", "language": "en"})
+    refused = client.get("/pronunciation/export", params={"format": "pls"})
+    assert refused.status_code == 400
+    assert "JSON" in refused.json()["detail"]

@@ -1,5 +1,14 @@
 # Engine venvs & disk usage
 
+The Model Catalogue now exposes a structured disk breakdown before install:
+model-weight download, package download, unique installed bytes, potentially
+shared bytes, temporary free-space requirement, destination volume, and the
+estimate confidence. Missing package or deduplication measurements are shown as
+unknown rather than zero. Opening an installed engine's disk details measures
+its model, environment, shared cache, and app-owned total separately. These
+values come from `config/models.yaml` and the sidecar installer specification;
+the UI does not maintain its own size table.
+
 Most engines run in-process in VoiceStudio's main environment. A few
 (**IndexTTS2**, **MOSS-TTS-v1.5**, **dots.tts**, and any engine whose
 dependencies conflict with the parent's `torch`/`transformers` pins) run in a
@@ -50,9 +59,8 @@ the parent whenever the engine allows it.** When it doesn't (IndexTTS2's
 unavoidable price of isolation — not a bug.
 
 The opt-in #498 engines illustrate both sides: **dots.tts** pins
-`torch==2.8.0` — the **same** build the parent constrains to — so it shares
-almost all of torch with the main venv and only its `transformers==4.57` +
-model deps are new. **MOSS-TTS-v1.5** pins `torch==2.9.1+cu128`, a **different**
+`torch==2.8.0` — a **different** build from the parent's `2.10.0` — so it pays a
+full extra torch copy plus its `transformers==4.57` model deps. **MOSS-TTS-v1.5** pins `torch==2.9.1+cu128`, a **different**
 build, so it pays a full extra multi-GB torch copy on CUDA hosts (the price of
 running an 8B model whose stack pins `transformers==5.0`).
 

@@ -1,3 +1,5 @@
+import ast
+import os
 import re
 import sqlite3
 import logging
@@ -10,12 +12,19 @@ logger = logging.getLogger("omnivoice.db")
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TYPE_RE = re.compile(r"^[A-Za-z0-9_ '\"\(\)\-\.]+$")
+_WAL_INITIALIZED_PATHS: set[str] = set()
 
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if DB_PATH not in _WAL_INITIALIZED_PATHS:
+        conn.execute("PRAGMA journal_mode=WAL")
+        _WAL_INITIALIZED_PATHS.add(DB_PATH)
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -57,7 +66,11 @@ _BASE_SCHEMA = """
         consent_recorded_at REAL DEFAULT NULL,
         kind TEXT DEFAULT 'clone',
         vd_states TEXT DEFAULT NULL,
-        created_at REAL
+        design_recipe TEXT DEFAULT NULL,
+        created_at REAL,
+        sync_id TEXT DEFAULT NULL,
+        consent_basis TEXT DEFAULT '',
+        consent_attested_at TEXT DEFAULT NULL
     );
     CREATE TABLE IF NOT EXISTS generation_history (
         id TEXT PRIMARY KEY,
@@ -71,6 +84,7 @@ _BASE_SCHEMA = """
         generation_time REAL,
         seed INTEGER DEFAULT NULL,
         starred INTEGER DEFAULT 0,
+        design_recipe TEXT DEFAULT NULL,
         created_at REAL,
         FOREIGN KEY (profile_id) REFERENCES voice_profiles(id)
     );
@@ -136,7 +150,9 @@ _BASE_SCHEMA = """
         created_at REAL NOT NULL,
         payload TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_job_events_job_seq ON job_events(job_id, seq);
+    -- The unique (job_id, seq) index is NOT created here: on a DB that still
+    -- holds duplicate pairs it would fail inside executescript and stop
+    -- startup. _ensure_job_events_unique_seq renumbers first, then creates it.
 
     -- Phase 1 AUTH-02: encrypted per-install key/value store. Used today
     -- for the HF token row + the per-install Fernet salt. Both fresh
@@ -173,17 +189,48 @@ _BASE_SCHEMA = """
         type TEXT NOT NULL DEFAULT 'respelling',
         language TEXT NOT NULL DEFAULT '*',
         enabled INTEGER NOT NULL DEFAULT 1,
-        created_at REAL
+        created_at REAL,
+        -- #3873: '' = applies to every voice; else the voice_profiles.id the
+        -- entry belongs to. Existing DBs get it via alembic 0018 / the
+        -- additive reconcile. No index here: init_db runs this script before
+        -- any column is added, so an index on it would break old DBs.
+        profile_id TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_pron_lang ON pronunciation_entries(language);
 
-    -- Remote GPU workers (docs/remote-workers.md). Opt-in: an install with no
-    -- remote workers never writes a row here and behaves exactly as before.
-    --
-    -- `public_key` is the worker's identity — a server-assigned id is a name,
-    -- not proof, so every reconnect is verified against this key. Revocation
-    -- is a persisted fact (not in-memory state) precisely so a restart of the
-    -- control plane cannot silently readmit a worker the user removed.
+    -- Phone call agent (docs/integrations/calls.md): one row per call placed
+    -- or answered by the agent. Full numbers stay in this local DB; the API
+    -- returns only remote_masked. Existing DBs get it via alembic
+    -- 0012_call_sessions (dual-path discipline).
+    CREATE TABLE IF NOT EXISTS call_sessions (
+        id TEXT NOT NULL PRIMARY KEY,
+        direction TEXT NOT NULL DEFAULT 'outbound',
+        remote_number TEXT NOT NULL DEFAULT '',
+        remote_masked TEXT NOT NULL DEFAULT '',
+        from_number TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL DEFAULT 'twilio',
+        provider_call_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        brief TEXT NOT NULL DEFAULT '',
+        profile_id TEXT NOT NULL DEFAULT '',
+        engine TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT '',
+        disclosure TEXT NOT NULL DEFAULT '',
+        max_minutes INTEGER NOT NULL DEFAULT 10,
+        outcome TEXT,
+        summary TEXT NOT NULL DEFAULT '',
+        transcript_json TEXT NOT NULL DEFAULT '[]',
+        timeline_json TEXT NOT NULL DEFAULT '[]',
+        recording_path TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at REAL,
+        started_at REAL,
+        ended_at REAL,
+        duration_s REAL
+    );
+    CREATE INDEX IF NOT EXISTS idx_call_sessions_created ON call_sessions(created_at);
+
+    -- Legacy tables kept for existing installs; the feature moved to VoiceStudio Pro.
     CREATE TABLE IF NOT EXISTS remote_workers (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL DEFAULT '',
@@ -197,8 +244,6 @@ _BASE_SCHEMA = """
         host_json TEXT NOT NULL DEFAULT '{}',
         capabilities_json TEXT NOT NULL DEFAULT '[]',
         max_concurrent_tasks INTEGER NOT NULL DEFAULT 1,
-        -- Bumped on every successful (re)connect. Messages stamped with an
-        -- older epoch are from a session we have already replaced.
         session_epoch INTEGER NOT NULL DEFAULT 0,
         consent_granted_at REAL,
         created_at REAL NOT NULL,
@@ -206,8 +251,6 @@ _BASE_SCHEMA = """
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_workers_key ON remote_workers(key_id);
 
-    -- Single-use join tokens. Only the hash is stored: the plaintext exists
-    -- once, in the dialog that shows it.
     CREATE TABLE IF NOT EXISTS remote_worker_enrollments (
         token_id TEXT PRIMARY KEY,
         secret_hash TEXT NOT NULL,
@@ -220,15 +263,8 @@ _BASE_SCHEMA = """
         used_by_worker TEXT
     );
 
-    -- Tasks dispatched to remote workers. Unlike the local `jobs` table (whose
-    -- startup sweep marks anything in-flight as failed), these must SURVIVE a
-    -- control-plane restart: the desktop app quits while a remote GPU keeps
-    -- rendering, and the worker is the source of truth for what is still
-    -- running. Reconciliation on reconnect rebuilds live state from here.
     CREATE TABLE IF NOT EXISTS remote_tasks (
         id TEXT PRIMARY KEY,
-        -- Client-supplied; deduplicates client retries before the worker
-        -- protocol is involved at all.
         idempotency_key TEXT,
         operation TEXT NOT NULL,
         engine TEXT NOT NULL DEFAULT '',
@@ -239,10 +275,6 @@ _BASE_SCHEMA = """
         max_attempts INTEGER NOT NULL DEFAULT 3,
         excluded_json TEXT NOT NULL DEFAULT '[]',
         error_json TEXT,
-        -- Written BEFORE RESULT_ACK is sent. If the server dies between
-        -- receiving a result and acknowledging it, the worker redelivers and
-        -- this row is what makes the second delivery a no-op instead of a
-        -- silently lost multi-minute render.
         result_ref TEXT,
         result_json TEXT,
         project_id TEXT,
@@ -274,10 +306,54 @@ _BASE_SCHEMA = """
         started_at REAL,
         finished_at REAL,
         lease_expires_at REAL,
-        grace_expires_at REAL
+        grace_expires_at REAL,
+        deadlines_json TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_remote_attempts_task ON remote_task_attempts(task_id);
     CREATE INDEX IF NOT EXISTS idx_remote_attempts_worker ON remote_task_attempts(worker_id, state);
+
+    -- VoiceStudio Cloud settings sync (S1). Same DDL as alembic 0014_cloud_sync.
+    CREATE TABLE IF NOT EXISTS cloud_sync_state (
+        organization_id TEXT PRIMARY KEY,
+        device_id TEXT,
+        cursor INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        choices_json TEXT NOT NULL DEFAULT '{}',
+        last_full_sync_at TEXT,
+        needs_update_json TEXT NOT NULL DEFAULT '{}',
+        full_pull_json TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE IF NOT EXISTS cloud_sync_items (
+        organization_id TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        deleted INTEGER NOT NULL,
+        schema_version INTEGER NOT NULL,
+        content_json TEXT,
+        PRIMARY KEY (organization_id, collection, item_id)
+    );
+    CREATE TABLE IF NOT EXISTS cloud_sync_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        organization_id TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        op TEXT NOT NULL CHECK (op IN ('put','delete')),
+        idempotency_key TEXT NOT NULL,
+        queued_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        gen INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cloud_sync_outbox_one_per_item
+        ON cloud_sync_outbox (organization_id, collection, item_id);
+    CREATE TABLE IF NOT EXISTS cloud_sync_local (
+        key TEXT PRIMARY KEY,
+        value_json TEXT,
+        seq INTEGER NOT NULL,
+        origin TEXT NOT NULL,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+    );
 """
 
 # Only tables/columns this module is allowed to ALTER. Prevents SQL injection via
@@ -373,6 +449,105 @@ def _reconcile_additive_columns(conn) -> None:
         canon.close()
 
 
+def _ensure_job_events_unique_seq(conn) -> None:
+    """Renumber duplicate (job_id, seq) events, then enforce uniqueness.
+
+    Mirrors alembic 0016 for installs where alembic cannot run. Duplicates came
+    from the old non-atomic writer; each is a real event, so rows are
+    renumbered in arrival order (seq, id) from the job's lowest seq, never
+    deleted. Jobs without a duplicate are untouched. Never raises: an index
+    that cannot be built must not stop startup.
+    """
+    try:
+        dup_jobs = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT job_id FROM job_events GROUP BY job_id, seq HAVING COUNT(*) > 1"
+            )
+        ]
+        for job_id in dup_jobs:
+            rows = conn.execute(
+                "SELECT id, seq FROM job_events WHERE job_id = ? ORDER BY seq, id", (job_id,)
+            ).fetchall()
+            base = rows[0][1]
+            conn.executemany(
+                "UPDATE job_events SET seq = ? WHERE id = ?",
+                [(base + offset, row[0]) for offset, row in enumerate(rows)],
+            )
+        if dup_jobs:
+            logger.info("job_events: renumbered duplicate seqs for %d job(s)", len(dup_jobs))
+        conn.execute("DROP INDEX IF EXISTS idx_job_events_job_seq")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_job_events_job_seq_unique "
+            "ON job_events(job_id, seq)"
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        logger.warning("job_events unique-seq repair failed: %s", exc)
+
+
+def _ensure_voice_sync_id_index(conn) -> None:
+    """Create the partial unique index on ``voice_profiles.sync_id``.
+
+    Alembic 0015 creates ``idx_voice_profiles_sync_id`` for the databases it can
+    reach. A bundled install whose interpreter cannot run alembic only ever gets
+    ``_BASE_SCHEMA`` plus this reconciler, and the index cannot live in
+    ``_BASE_SCHEMA``: ``CREATE TABLE IF NOT EXISTS`` never adds columns to a
+    pre-existing table, so an index over ``sync_id`` inside the same
+    ``executescript`` would abort on a legacy table that predates the column.
+    Create it here instead, after the additive reconcile guarantees the column,
+    so both paths converge on the same schema (the invariant above).
+
+    Duplicate non-null sync ids already on a database (a local merge from before
+    the index existed) must not brick startup: the index is skipped with a
+    warning and cloud sync reports the identity conflict instead.
+    """
+    try:
+        if "sync_id" not in {r[1] for r in conn.execute("PRAGMA table_info(voice_profiles)")}:
+            return
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_profiles_sync_id "
+            "ON voice_profiles(sync_id) WHERE sync_id IS NOT NULL"
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        logger.warning("voice_profiles sync-id index not created: %s", exc)
+
+
+_PERF_INDEXES = (
+    ("idx_voice_profiles_created", "voice_profiles", ('created_at',), "created_at DESC"),
+    ("idx_generation_history_created", "generation_history", ('created_at',), "created_at DESC"),
+    ("idx_generation_history_profile", "generation_history", ('profile_id',), "profile_id"),
+    ("idx_generation_history_starred", "generation_history", ('starred', 'created_at'), "starred, created_at DESC"),
+    ("idx_dub_history_created", "dub_history", ('created_at',), "created_at DESC"),
+    ("idx_studio_projects_updated", "studio_projects", ('updated_at',), "updated_at DESC"),
+    ("idx_export_history_created", "export_history", ('created_at',), "created_at DESC"),
+)
+
+
+def _ensure_perf_indexes(conn) -> None:
+    """Create the list/history sort indexes after the additive reconcile.
+
+    They cannot live in ``_BASE_SCHEMA``: ``CREATE TABLE IF NOT EXISTS`` never
+    adds columns to a pre-existing table, so an index over a column a legacy DB
+    predates (``generation_history.starred``) would abort the whole
+    ``executescript`` before ``_migrate`` could add it. Each index is created
+    only when its table and columns exist; otherwise it is skipped with a log.
+    """
+    for name, table, cols, spec in _PERF_INDEXES:
+        try:
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if not set(cols) <= have:
+                logger.warning("perf index %s skipped: %s lacks %s", name, table, sorted(set(cols) - have))
+                continue
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({spec})")
+        except sqlite3.Error as exc:
+            logger.warning("perf index %s not created: %s", name, exc)
+    conn.commit()
+
+
 def ensure_schema() -> None:
     """Idempotently ensure the base tables + additive columns exist.
 
@@ -388,12 +563,16 @@ def ensure_schema() -> None:
     try:
         conn.executescript(_BASE_SCHEMA)
         _reconcile_additive_columns(conn)
+        _ensure_job_events_unique_seq(conn)
+        _ensure_voice_sync_id_index(conn)
+        _ensure_perf_indexes(conn)
         conn.commit()
     finally:
         conn.close()
 
 
 def init_db():
+    _WAL_INITIALIZED_PATHS.discard(DB_PATH)
     conn = get_db()
     try:
         conn.executescript(_BASE_SCHEMA)
@@ -406,6 +585,9 @@ def init_db():
         # (consent_audio_path, kind, ...). Runs regardless of whether alembic
         # below succeeds, so an unrunnable alembic can't leave a 500-ing schema.
         _reconcile_additive_columns(conn)
+        _ensure_job_events_unique_seq(conn)
+        _ensure_voice_sync_id_index(conn)
+        _ensure_perf_indexes(conn)
         conn.commit()
     finally:
         conn.close()
@@ -485,6 +667,74 @@ def _plan_alembic(cfg) -> str:
         return "indeterminate"
 
 
+def _fast_alembic_heads(versions_dir: str) -> set[str] | None:
+    """Compute Alembic head revision IDs directly from migration files via AST.
+
+    Avoids importing ``alembic`` / ``sqlalchemy`` / ``mako`` (~900 ms) on warm
+    startups when the database is already stamped at head. Returns ``None`` if
+    any migration file cannot be parsed unambiguously, signalling the caller to
+    fall back to Alembic's own ``ScriptDirectory``.
+    """
+    try:
+        entries = [
+            f for f in os.listdir(versions_dir)
+            if f.endswith(".py") and not f.startswith("_")
+        ]
+    except OSError:
+        return None
+    if not entries:
+        return None
+
+    revisions: set[str] = set()
+    down_revisions: set[str] = set()
+    for fname in entries:
+        fpath = os.path.join(versions_dir, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=fpath)
+        except Exception:  # noqa: BLE001
+            return None
+
+        rev: str | None = None
+        down_seen = False
+        for node in tree.body:
+            target_name: str | None = None
+            value_node = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                value_node = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                target_name = node.target.id
+                value_node = node.value
+            if target_name not in ("revision", "down_revision"):
+                continue
+            try:
+                val = ast.literal_eval(value_node)
+            except Exception:  # noqa: BLE001
+                return None
+            if target_name == "revision":
+                if not isinstance(val, str) or not val:
+                    return None
+                rev = val
+            else:
+                down_seen = True
+                if val is None:
+                    pass
+                elif isinstance(val, str):
+                    down_revisions.add(val)
+                elif isinstance(val, (tuple, list)) and all(isinstance(x, str) for x in val):
+                    down_revisions.update(val)
+                else:
+                    return None
+
+        if rev is None or not down_seen:
+            return None
+        revisions.add(rev)
+
+    heads = revisions - down_revisions
+    return heads if heads else None
+
+
 def _run_alembic_upgrade() -> None:
     """`alembic upgrade head` on startup, wrapped in the data-safety net.
 
@@ -499,19 +749,28 @@ def _run_alembic_upgrade() -> None:
       startup stops with a message naming the backup, instead of silently
       running the app on a half-migrated DB.
     """
+    # Walk up from backend/core/db.py to find the alembic.ini at the
+    # project root.
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(os.path.dirname(here))
+    ini = os.path.join(root, "alembic.ini")
+    if not os.path.isfile(ini):
+        logger.debug("alembic.ini not found at %s; skipping migrations", ini)
+        return
+
+    # Fast-path: when already stamped at head, skip importing alembic +
+    # sqlalchemy + mako (~900 ms saved on every normal app launch).
+    versions_dir = os.path.join(root, "backend", "migrations", "versions")
+    fast_heads = _fast_alembic_heads(versions_dir)
+    if fast_heads:
+        stamped = _stamped_revisions(DB_PATH)
+        if stamped and stamped == fast_heads:
+            return
+
     try:
-        import os
         from alembic import command
         from alembic.config import Config
 
-        # Walk up from backend/core/db.py to find the alembic.ini at the
-        # project root.
-        here = os.path.dirname(os.path.abspath(__file__))
-        root = os.path.dirname(os.path.dirname(here))
-        ini = os.path.join(root, "alembic.ini")
-        if not os.path.isfile(ini):
-            logger.debug("alembic.ini not found at %s; skipping migrations", ini)
-            return
         cfg = Config(ini)
         cfg.set_main_option("sqlalchemy.url", f"sqlite:///{DB_PATH}")
         # In-app run: alembic.ini's logging section must not touch the live

@@ -1,8 +1,8 @@
 """CHANGELOG.md quiet-style linter — deterministic CI for the release-notes rule.
 
 CLAUDE.md, "Release notes / changelog" (hard rule, owner-restyled 2026-07-17):
-sections are **quiet and scannable** — a short `**Highlights**` bullet list
-first, then `### Changed` / `### Added` / … subsections where each entry is a
+change entries are **quiet and scannable** — an optional tagged-release
+introduction may precede the short `**Highlights**` bullet list, followed by `### Changed` / `### Added` / … subsections where each entry is a
 single one-liner carrying its `(#NNN)` ref and `— thanks @user!` credit where
 applicable. No multi-line paragraphs, no raw commit dumps.
 
@@ -33,6 +33,8 @@ _MAX_ENTRY_CHARS = 400
 # Entry subsections whose bullets must carry a `(#N)` ref or a
 # `— thanks @user!` credit. Changed/Docs/CI/License lines are often
 # owner-authored housekeeping without an issue, so only these two.
+# Unreleased CI entries are also checked below; published infrastructure
+# notes remain grandfathered so old releases do not need invented references.
 _REF_REQUIRED_SECTIONS = {"Added", "Fixed"}
 
 # Owner-authored infra entries allowed without a ref/credit (direct-to-main
@@ -47,6 +49,17 @@ _REF_ALLOWLIST = (
     "Remote workers** sends individual jobs to GPUs",
     # owner-requested workspace promotion (engines + model store out of Settings), no issue
     "Model Catalogue** — a workspace of its own",
+    # owner-authored hardening committed without a public issue
+    "The local API refuses requests sent by other websites",
+    "URL imports accept only http(s) links",
+    "Gallery, dubbing, voice-profile and batch uploads accept audio and video files only",
+    # owner-authored download hardening, no public issue
+    "Model downloads keep every file inside the model cache",
+    # owner-authored entries without a public reference
+    "The desktop app attaches only to a local backend that identifies itself",
+    "Dubbing and batch jobs accept only plain language codes",
+    "Saved voice, gallery and call-recording files are read only from inside",
+    "Engine install folders can no longer be set to a typed path",
 )
 
 _HEADING = re.compile(r"^## \[([^\]]+)\](?:\s*[—–-]\s*(.*))?$")
@@ -88,12 +101,32 @@ def lint_changelog(text):
         subsection = None  # current "### X" title, None = section preamble
         has_subsections = any(ln.startswith("### ") for _, ln in body)
         has_highlights = any(ln.strip() == "**Highlights**" for _, ln in body)
-        if has_subsections and not has_highlights:
+        # Highlights are curated when a release is cut (scripts/release.py runs
+        # this lint on the new section), so a growing Unreleased may lack them.
+        if has_subsections and not has_highlights and heading != "## [Unreleased]":
             violations.append(
                 f"{heading}: entry subsections exist but no `**Highlights**` "
                 f"block — quiet style opens with a short Highlights bullet "
                 f"list ({_RULE})."
             )
+        # The presentation rule starts with v0.5.4. Published history and the
+        # growing Unreleased section retain their existing cardinality.
+        version = _HEADING.match(heading).group(1)
+        version_parts = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+        if has_highlights and version_parts and tuple(map(int, version_parts.groups())) >= (0, 5, 4):
+            in_highlights = False
+            highlight_count = 0
+            for _, line in body:
+                if line.strip() == "**Highlights**":
+                    in_highlights = True
+                elif in_highlights and line.startswith("### "):
+                    break
+                elif in_highlights and line.startswith("- "):
+                    highlight_count += 1
+            if not 3 <= highlight_count <= 5:
+                violations.append(
+                    f"{heading}: expected 3–5 Highlight bullets, found {highlight_count}."
+                )
         last_bullet = None  # (lineno, text) of the most recent bullet
         for lineno, line in body:
             if line.startswith("### "):
@@ -111,7 +144,8 @@ def lint_changelog(text):
                         f"({_RULE}): {line[:120]}…"
                     )
                 if (
-                    subsection in _REF_REQUIRED_SECTIONS
+                    (subsection in _REF_REQUIRED_SECTIONS
+                     or (heading == "## [Unreleased]" and subsection == "CI"))
                     and not _REF_AT_END.search(line)
                     and not _CREDIT.search(line)
                     and not any(a in line for a in _REF_ALLOWLIST)
@@ -158,6 +192,34 @@ def test_repo_changelog_is_quiet_style():
 
 # ── linter self-tests: each rule must actually fire ──────────────────────────
 
+
+def _duplicate_versions(text):
+    """Versions with more than one section, read by the app's own parser
+    (core.changelog), which strips whitespace and a leading "v" and skips
+    headings such as [Unreleased], so `[v0.5.2]` and `[0.5.2]` are one version."""
+    from core.changelog import parse_changelog
+
+    versions = [r["version"] for r in parse_changelog(text, limit_versions=10**6)]
+    return sorted({v for v in versions if versions.count(v) > 1})
+
+
+def test_every_version_has_one_section():
+    """release.yml publishes the FIRST `## [X.Y.Z]` section as the release
+    body and stops at the next heading, so a second section for the same
+    version silently drops out of the notes (v0.5.2 was prepared twice)."""
+    with open(_REPO_CHANGELOG, encoding="utf-8") as fh:
+        dupes = _duplicate_versions(fh.read())
+    assert not dupes, f"CHANGELOG.md has more than one section for: {dupes}"
+
+
+def test_duplicate_versions_are_found_however_the_heading_is_written():
+    text = (
+        "# Changelog\n\n## [Unreleased]\n\n## [v0.5.2] — 2026-09-10\n\n- a (#1)\n\n"
+        "## [ 0.5.2 ] — 2026-09-02\n\n- b (#2)\n\n## [0.5.1] — 2026-08-28\n\n- c (#3)\n"
+    )
+    assert _duplicate_versions(text) == ["0.5.2"]
+
+
 _GOOD = """# Changelog
 
 ## [Unreleased]
@@ -194,7 +256,7 @@ def test_linter_accepts_quiet_sample_and_grandfathers_old_sections():
 
 
 def test_linter_flags_missing_highlights():
-    bad = "## [Unreleased]\n\n### Fixed\n\n- A bug (#1)\n"
+    bad = "## [9.9.9] — 2099-01-01\n\n### Fixed\n\n- A bug (#1)\n"
     v = lint_changelog(bad)
     assert len(v) == 1 and "**Highlights**" in v[0]
 
@@ -248,3 +310,60 @@ def test_linter_scopes_by_date_not_position():
     assert len(v) == 2  # missing Highlights + missing ref, 1.0.1 only
     assert all("New-era" in x or "Highlights" in x for x in v)
     assert not any("Old-era" in x for x in v)
+
+
+def test_unreleased_ci_entries_require_a_reference():
+    text = "## [Unreleased]\n\n**Highlights**\n\n- Summary\n\n### CI\n\n- Packaging fix\n"
+    assert any("(#N)" in error for error in lint_changelog(text))
+    assert lint_changelog(text.replace("- Packaging fix", "- Packaging fix (#2157)")) == []
+
+
+def test_tagged_release_highlights_cardinality_ignores_the_introduction():
+    """New releases enforce 3–5 Highlights without counting intro bullets."""
+    for count in range(7):
+        text = (
+            "## [0.5.4] — 2026-09-17\n\nRelease introduction.\n\n"
+            "- [Download](https://example.com/app)\n\n"
+            "**Highlights**\n\n"
+            + "- A user-visible improvement\n" * count
+            + "\n### Fixed\n\n- A regression fixed (#2179)\n"
+        )
+        violations = lint_changelog(text)
+        if 3 <= count <= 5:
+            assert violations == []
+        else:
+            assert any("3–5 Highlight bullets" in item for item in violations)
+
+
+def test_highlight_cardinality_preserves_published_and_work_in_progress_notes():
+    """The new tagged-release limit must not rewrite historical or draft notes."""
+    for heading in ("## [0.5.3] — 2026-09-17", "## [Unreleased]"):
+        text = heading + "\n\n**Highlights**\n\n- One item\n\n### Fixed\n\n- Fix (#1)\n"
+        assert lint_changelog(text) == []
+
+
+def test_unreleased_may_grow_without_highlights_until_the_release_is_cut():
+    """After a release, fragments land in an empty Unreleased with no Highlights."""
+    unreleased = "## [Unreleased]\n\n### Fixed\n\n- A fix (#1)\n"
+    assert lint_changelog(unreleased) == []
+    released = unreleased.replace("[Unreleased]", "[9.9.9] — 2099-01-01")
+    assert any("**Highlights**" in v for v in lint_changelog(released))
+
+
+def test_reference_allowlist_entries_still_exist() -> None:
+    """Every grandfathered entry must still be in `CHANGELOG.md`.
+
+    `_REF_ALLOWLIST` exempts owner-authored entries that never had a public issue.
+    Nothing pruned it, so an entry whose line is later reworded or deleted
+    keeps exempting future entries from needing a reference —
+    the exemption outlives the reason it was granted. Delete the entry when its
+    line goes; this test says which ones.
+    """
+    with open(_REPO_CHANGELOG, encoding="utf-8") as handle:
+        text = handle.read()
+    stale = [entry for entry in _REF_ALLOWLIST if entry not in text]
+    assert not stale, (
+        "these _REF_ALLOWLIST entries no longer match a CHANGELOG.md line — delete them "
+        "from tests/test_changelog_style.py:\n  " + "\n  ".join(stale)
+    )
+

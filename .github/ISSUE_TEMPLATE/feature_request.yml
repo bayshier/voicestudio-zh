@@ -14,7 +14,7 @@ body:
     id: problem
     attributes:
       label: 它解决什么问题？
-      description: 它针对的使用场景 / 痛点（“当我……的时候，我没办法……”）。
+      description: 它针对的使用场景 / 痛点（“当我……的时候，我做不到……”）。
     validations:
       required: true
   - type: textarea
@@ -45,4 +45,6 @@ body:
   - type: markdown
     attributes:
       value: |
-        > VoiceStudio 是**本地优先**的——核心功能离线可用，无需账户、API 密钥或云端调用，并且在 macOS/Windows/Linux 上行为一致。符合这些约束的提案最容易落地。
+        > VoiceStudio 是**本地优先**的——核心功能可离线使用，无需账户、
+        API 密钥或云端调用，并且在 macOS/Windows/Linux 上行为一致。符合
+        这些约束的提案最容易落地。

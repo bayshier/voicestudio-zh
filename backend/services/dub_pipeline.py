@@ -31,6 +31,7 @@ import hashlib
 import json
 import logging
 import os
+import uuid
 import re
 import shutil
 import subprocess
@@ -38,13 +39,24 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import AsyncIterator, Optional
 
 import soundfile as sf
 
 from core.config import DUB_DIR
 from fastapi import HTTPException
-from services.ffmpeg_utils import find_ffmpeg, find_ffprobe, _get_semaphore, _spawn_with_retry
+from services.ffmpeg_utils import (
+    _get_semaphore,
+    _spawn_with_retry,
+    find_ffmpeg,
+    find_ffprobe,
+    local_inputs_only,
+    raise_for_audio_extract_failure,
+    require_audio_stream,
+    validate_media_source,
+)
+from services.srt_parser import parse_webvtt_timing_line, spoken_cue_text, webvtt_content_blocks
 from services.model_manager import get_best_device
 # Process lifecycle moved to its own leaf module so ffmpeg_utils can import
 # it at module top (no dub_pipeline ↔ ffmpeg_utils cycle). Re-exported here —
@@ -61,8 +73,59 @@ from core.db import db_conn
 from core import event_bus
 from core import failure
 from core.logging_utils import log_safe
+from core.path_security import UnsafePath, resolve_within, safe_relative_path
 
 logger = logging.getLogger("omnivoice.dub_pipeline")
+
+
+def _media_process_error(tool: str, returncode: int, stderr: bytes, *, paths=()) -> str:
+    """Keep the actionable end of native diagnostics without leaking paths."""
+    from core.scrub import scrub_text
+    detail = stderr.decode(errors="replace").replace("\r\n", "\n")
+    # Progress bars (Demucs tqdm, ffmpeg stats) redraw one line with "\r";
+    # keep only each line's final frame so they can't push the real error
+    # out of the tail (#3751).
+    detail = "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in detail.split("\n"))
+    # Input/output may live outside home directories (mounted media, Windows
+    # drive roots). Remove the exact command paths before generic scrubbing.
+    for path in sorted((str(p) for p in paths if p), key=len, reverse=True):
+        for variant in {path, path.replace("\\", "/"), path.replace("/", "\\")}:
+            detail = detail.replace(variant, "[redacted path]")
+    detail = scrub_text(detail).strip()
+    tail = detail[-2000:]
+    if len(detail) > 2000:
+        tail = "…" + tail
+    return f"{tool} exited with code {returncode}" + (f": {tail}" if tail else ". No diagnostic output.")
+
+
+def _discard_partial_audio(*paths: str | None) -> None:
+    """Remove only the extraction outputs owned by the failed stage."""
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass  # The failed process may not have created an output yet.
+        except OSError:
+            logger.warning("Could not remove partial extraction output")
+
+
+def _discard_invalid_source_copy(job_dir: str, media_path: str) -> None:
+    """Free a failed ingest copy, never a source outside an app-owned job dir."""
+    job = os.path.realpath(job_dir)
+    media = os.path.realpath(media_path)
+    if (
+        os.path.normcase(os.path.dirname(job)) != os.path.normcase(os.path.realpath(DUB_DIR))
+        or os.path.normcase(os.path.dirname(media)) != os.path.normcase(job)
+        or not os.path.basename(media).startswith("original.")
+    ):
+        return
+    try:
+        os.unlink(media)
+    except OSError:
+        logger.warning("Could not discard invalid media copy for job %s", log_safe(os.path.basename(job)))
+
 
 # ── Module-level state ──────────────────────────────────────────────────────
 # These used to live in dub_core.py. The router now re-exports them for
@@ -73,9 +136,33 @@ _dub_jobs: dict[str, dict] = {}
 # helpers call it while already holding it.
 _dub_jobs_lock = threading.RLock()
 
+
+def _copy_into_job(source: str, dest: str) -> None:
+    """Copy a reused artifact into a job by replacement, never by writing in place.
+
+    A ZIP export may hold a hard link to the current file; replacing the name
+    leaves that link whole. If the name cannot be replaced (Windows, while a
+    reader has it open), fall back to the in-place copy.
+    """
+    staged = f"{dest}.{uuid.uuid4().hex}.tmp"
+    try:
+        shutil.copy2(source, staged)
+        os.replace(staged, dest)
+    except OSError as exc:
+        logger.info("Reused dub artifact copied in place (%s)", type(exc).__name__)
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass  # never created, or already moved
+        shutil.copy2(source, dest)
+
 #: Ingests currently running. Used only so "clear history" can also sweep a job
 #: that has no row yet — it would appear in no id list otherwise.
 _inflight_jobs: set[str] = set()
+
+from core import activity as _activity  # noqa: E402
+
+_activity.register_probe("dub-ingest", lambda: bool(_inflight_jobs))
 
 #: Recently-deleted job ids, most-recent last. Guarded by ``_dub_jobs_lock``.
 #:
@@ -138,6 +225,81 @@ def safe_job_dir(job_id: str) -> Optional[str]:
     return candidate
 
 
+#: Voice references (``voice_*.wav``, ``seg_ref_*.wav``) cut by one
+#: transcription live in ``<job dir>/refs/<run>/``. File names repeat between
+#: runs, so a shared folder let a transcription still extracting overwrite the
+#: clips that subtitles imported meanwhile point to. Jobs written before this
+#: layout keep their references in the job dir itself; those paths are stored
+#: absolute in the job and are left untouched.
+REFERENCE_RUNS_DIRNAME = "refs"
+
+
+def new_reference_run_dir(base_dir: str) -> str:
+    """Create and return a private folder for one transcription's references."""
+    run_dir = os.path.join(base_dir, REFERENCE_RUNS_DIRNAME, uuid.uuid4().hex[:12])
+    os.makedirs(run_dir, exist_ok=True)
+    return run_dir
+
+
+def _job_reference_paths(job: dict) -> set[str]:
+    paths = set()
+    for key in ("segment_clones", "speaker_clones"):
+        clones = job.get(key)
+        if not isinstance(clones, dict):
+            continue
+        for info in clones.values():
+            ref = info.get("ref_audio") if isinstance(info, dict) else None
+            if isinstance(ref, str) and ref:
+                paths.add(os.path.normcase(os.path.realpath(ref)))
+    return paths
+
+
+def discard_reference_run(run_dir: Optional[str], job: Optional[dict] = None) -> None:
+    """Delete one transcription's reference folder, sparing files in use.
+
+    Only folders created by :func:`new_reference_run_dir` are touched. Runs
+    under ``_dub_jobs_lock``, the lock an SRT import holds while it selects and
+    saves the references it keeps, and checks ``job`` at deletion time: a
+    folder any of its saved references still points into is kept whole. A
+    file a running render holds (``core.voice_leases``) survives too, and with
+    it the folder; it goes with the job directory instead.
+    """
+    if not run_dir:
+        return
+    if os.path.basename(os.path.dirname(os.path.normpath(run_dir))) != REFERENCE_RUNS_DIRNAME:
+        return
+    from core import voice_leases
+
+    with _dub_jobs_lock:
+        # Never follow a link out of the job folder: neither the run folder
+        # nor its refs/ parent may be a symlink, and the run must resolve to a
+        # direct child of the real refs/ folder.
+        refs_dir = os.path.dirname(os.path.normpath(run_dir))
+        if os.path.islink(run_dir) or os.path.islink(refs_dir):
+            return
+        if os.path.dirname(os.path.realpath(run_dir)) != os.path.realpath(refs_dir):
+            return
+        root = os.path.normcase(os.path.realpath(run_dir)) + os.sep
+        if job is not None and any(p.startswith(root) for p in _job_reference_paths(job)):
+            return
+        try:
+            entries = list(os.scandir(run_dir))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    voice_leases.remove_if_unused(entry.path)
+            except OSError:
+                # Best effort: a file that vanished or is still locked stays for the next sweep.
+                pass
+        try:
+            os.rmdir(run_dir)
+        except OSError:
+            # Not empty yet (a leased file was kept) or already gone; either is fine.
+            pass
+
+
 def job_dir_referenced_by_others(job_id: str) -> "list[str]":
     """History ids of OTHER jobs whose persisted paths point into ``job_id``'s
     directory (#1331, the deletion half).
@@ -162,19 +324,19 @@ def job_dir_referenced_by_others(job_id: str) -> "list[str]":
     needle = target.rstrip(os.sep) + os.sep
     # JSON-encoded job_data escapes backslashes, so match the Windows form too.
     needle_json = needle.replace("\\", "\\\\")
-    holders: list[str] = []
     try:
         with db_conn() as conn:
+            # The substring scan runs inside SQLite (``instr`` is case-sensitive
+            # and needs no LIKE escaping for ``%``/``_`` in paths), so no
+            # multi-megabyte job blob is loaded into Python per history row.
             rows = conn.execute(
-                "SELECT id, job_data FROM dub_history WHERE id != ?", (job_id,)
+                "SELECT id FROM dub_history WHERE id != ? "
+                "AND (instr(job_data, ?) > 0 OR instr(job_data, ?) > 0)",
+                (job_id, needle, needle_json),
             ).fetchall()
     except Exception:
         return []  # no DB, nothing persisted can reference us
-    for row in rows:
-        data = row["job_data"] or ""
-        if needle in data or needle_json in data:
-            holders.append(row["id"])
-    return holders
+    return [row["id"] for row in rows]
 
 
 def sse_event(event: str, payload) -> bytes:
@@ -221,7 +383,25 @@ def find_cached_job(content_hash: str, exclude_job_id: str) -> Optional[dict]:
         # without it, reusing the cache would silently keep serving the
         # narrow-band mono bed forever for that video. Re-separating once is
         # the better deal.
-        if not os.path.isfile(os.path.join(cached_dir, "audio_hq.wav")):
+        # A job whose background separation failed holds the mixed fallback
+        # audio as its "vocals"; reusing it would make a retry skip separation.
+        if job.get("background_separation") == "failed":
+            continue
+        # Externally separated stems belong to their own job. A reused job id
+        # can keep an older row's hash, so the flag, not the hash, excludes it.
+        if job.get("external_stems"):
+            continue
+        # Jobs written before the marker above existed carry no flag: a cache
+        # without a bed on disk is the same failed separation (#4346), and its
+        # "vocals" is a byte copy of the source mix.
+        # A job that deliberately skipped separation (voice-only request,
+        # #4218) has no bed and no HQ stems by design; only its own
+        # ":voice-only" content hash can reach it, so it is reusable as-is.
+        skipped = job.get("background_separation") == "skipped"
+        no_vocals = job.get("no_vocals_path")
+        if not skipped and (not no_vocals or not os.path.isfile(no_vocals)):
+            continue
+        if not skipped and not os.path.isfile(os.path.join(cached_dir, "audio_hq.wav")):
             logger.info(
                 "cache candidate %s has pre-HQ (mono/16k-derived) stems — "
                 "skipping reuse so separation reruns at full quality", row["id"],
@@ -274,6 +454,65 @@ def put_job(job_id: str, job: dict) -> None:
     """Insert / replace the in-memory job record. Does NOT persist."""
     with _dub_jobs_lock:
         _dub_jobs[job_id] = job
+
+
+def _revision(job: dict, key: str) -> int:
+    try:
+        return int(job.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def source_segments_revision(job: dict) -> int:
+    """How many times the job's source subtitles have been replaced.
+
+    A dub render reads its segments from the request once and publishes
+    minutes later. Comparing this counter at publication tells it whether an
+    SRT import, caption seed, cleanup or transcription replaced the subtitles
+    meanwhile, so it cannot publish over the newer ones. Another render
+    publishing its own segments does not count: both were rendered from what
+    the editor held.
+    """
+    return _revision(job, "segments_rev")
+
+
+def segments_revision(job: dict) -> int:
+    """How many times ``job["segments"]`` has been replaced by any writer.
+
+    Counts source replacements and render publications alike. Transcription
+    checks this one: a dub that published edited segments while it ran is
+    newer than the transcript it produced.
+    """
+    return _revision(job, "segments_write_rev")
+
+
+def _replace_segments(job: dict, segments: list, *, source: bool) -> None:
+    with _dub_jobs_lock:
+        job["segments"] = segments
+        job["segments_write_rev"] = segments_revision(job) + 1
+        if source:
+            job["segments_rev"] = source_segments_revision(job) + 1
+
+
+def replace_source_segments(job: dict, segments: list) -> None:
+    """Replace the job's source subtitles and advance both revisions.
+
+    Every writer of ``job["segments"]`` goes through this or
+    :func:`publish_rendered_segments` (enforced by
+    ``tests/test_dub_source_revision.py``). Annotations made in place (QC
+    marks) are not replacements and leave the revisions alone.
+    """
+    _replace_segments(job, segments, source=True)
+
+
+def publish_rendered_segments(job: dict, segments: list) -> None:
+    """Store the segments a finished render was generated from.
+
+    Advances :func:`segments_revision` so a transcription still running cannot
+    commit over them, but not :func:`source_segments_revision`, so a concurrent
+    render of another language is not rejected.
+    """
+    _replace_segments(job, segments, source=False)
 
 
 def merge_job(job_id: str, updates: dict) -> bool:
@@ -404,6 +643,78 @@ def merge_and_save_job(
         return True
 
 
+def _external_stem_path(job_dir: str, name: str, duration: float) -> str:
+    """Validate a WAV in the job directory and return its resolved path."""
+    try:
+        if "/" in safe_relative_path(name):
+            raise UnsafePath("nested stem filename")
+        path = resolve_within(job_dir, name)
+    except UnsafePath as exc:
+        raise ValueError("Stem must be a WAV filename in the job directory") from exc
+    if path.parent != Path(job_dir) or path.suffix.lower() != ".wav" or not path.is_file():
+        raise ValueError("Stem must be an existing WAV in the job directory")
+    try:
+        info = sf.info(path)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Stem must be readable WAV audio") from exc
+    if info.format not in {"WAV", "WAVEX", "RF64"} or info.frames <= 0:
+        raise ValueError("Stem must be readable WAV audio")
+    if abs(info.frames / info.samplerate - duration) > 1.0:
+        raise ValueError("Stem duration differs from the source audio by more than one second")
+    return str(path)
+
+
+def attach_external_stems(job_id: str, vocals: str, no_vocals: str | None) -> bool:
+    """Persist validated stems for an external-separation job before transcription."""
+    job_dir = safe_job_dir(job_id)
+    job = get_job(job_id) if job_dir else None
+    if job is None:
+        raise LookupError("Dub job not found")
+    if not job.get("external_stems"):
+        raise ValueError("Prepare the job with external_stems before attaching audio")
+    duration = float(job.get("duration") or 0)
+    voices = _external_stem_path(job_dir, vocals, duration)
+    bed = _external_stem_path(job_dir, no_vocals, duration) if no_vocals else None
+    updates = {"vocals_path": voices, "no_vocals_path": bed, "background_separation": "ok" if bed else "skipped"}
+    with _dub_jobs_lock:
+        if _dub_jobs.get(job_id) is not job or job_id in _withdrawn_jobs:
+            raise LookupError("Dub job not found")
+        if job_id in _inflight_jobs or not job.get("background_separation"):
+            raise ValueError("Wait for media preparation before attaching stems")
+        if job.get("segments") or job.get("dubbed_tracks"):
+            raise ValueError("Attach stems before transcribing or rendering")
+        # A transcription already reading the old audio must not publish: the
+        # write revision it captured no longer matches, so it discards.
+        updates["segments_write_rev"] = segments_revision(job) + 1
+        save_job(job_id, {**job, **updates}, job.get("filename") or "", duration, strict=True)
+        job.update(updates)
+    return bed is not None
+
+
+async def aput_and_save_job(job_id: str, job: dict, **kwargs) -> bool:
+    """:func:`put_and_save_job` without blocking the event loop.
+
+    The whole atomic step (tombstone check, ``json.dumps`` of the job, SQLite
+    UPSERT) runs in a worker thread. It still takes ``_dub_jobs_lock`` there, so
+    the #1252 delete/resurrect ordering is unchanged; only the caller's event
+    loop stays free. A large job (thousands of segments) used to stall every SSE
+    stream and health check for the length of the dump. Completion saves keep
+    the synchronous :func:`merge_and_save_job`.
+    """
+    worker = asyncio.ensure_future(asyncio.to_thread(put_and_save_job, job_id, job, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Cancelling the await does not stop the running thread. Let it finish
+        # (it may be waiting on ``_dub_jobs_lock``) BEFORE the caller's cancel
+        # cleanup removes the job, or the save would re-create it afterwards.
+        try:
+            await worker
+        except Exception:  # noqa: BLE001 — the cancellation is what propagates
+            pass
+        raise
+
+
 def purge_jobs(job_ids, *, delete_rows, include_inflight: bool = False) -> None:
     """Delete history rows and evict the in-memory records as ONE atomic step.
 
@@ -432,7 +743,7 @@ def purge_jobs(job_ids, *, delete_rows, include_inflight: bool = False) -> None:
         _expire_withdrawn(now, protected=len(targets))
 
 
-def save_job(job_id: str, job: dict, filename: str = "", duration: float = 0.0, content_hash: str = "") -> None:
+def save_job(job_id: str, job: dict, filename: str = "", duration: float = 0.0, content_hash: str = "", *, strict: bool = False) -> None:
     """Persist dub job state to SQLite so it survives restarts. Uses UPSERT
     on `id` so repeated saves in a session keep the latest snapshot.
 
@@ -444,6 +755,8 @@ def save_job(job_id: str, job: dict, filename: str = "", duration: float = 0.0, 
     keys history restore off language_code, so a frozen "" hid finished
     tracks until the user re-picked a language.
     """
+    # Speaker reanalysis publishes its in-memory candidate only after a durable
+    # write; strict callers must observe failure instead of a successful replay.
     with _dub_jobs_lock:
         # The withdrawal gate lives HERE, not in the callers (#1252 review).
         # Eight call sites across generate / translate / export / core persist
@@ -451,14 +764,19 @@ def save_job(job_id: str, job: dict, filename: str = "", duration: float = 0.0, 
         # post-ingest save able to resurrect a dub the user deleted mid-render.
         # One choke point closes the class and the ninth caller inherits it.
         if job_id in _withdrawn_jobs:
+            if strict:
+                raise LookupError("Dub job was deleted")
             logger.info(
                 "Dub job %s was deleted while it was still running — not persisting", log_safe(job_id),
             )
             return
-        _persist_job(job_id, job, filename, duration, content_hash)
+        if strict:
+            _persist_job(job_id, job, filename, duration, content_hash, strict=True)
+        else:
+            _persist_job(job_id, job, filename, duration, content_hash)
 
 
-def _persist_job(job_id: str, job: dict, filename: str, duration: float, content_hash: str) -> None:
+def _persist_job(job_id: str, job: dict, filename: str, duration: float, content_hash: str, *, strict: bool = False) -> None:
     """The actual write. Callers go through :func:`save_job`, which gates it."""
     try:
         segments = job.get("segments") or []
@@ -484,6 +802,8 @@ def _persist_job(job_id: str, job: dict, filename: str, duration: float, content
             )
     except Exception as exc:
         logger.error("Failed to persist dub job %s: %s", log_safe(job_id), log_safe(exc))
+        if strict:
+            raise
         return
     event_bus.emit("dub_history", {"action": "saved", "id": job_id})
 
@@ -538,6 +858,7 @@ async def run_proc_streaming_stderr(
     cmd: list[str],
     *,
     timeout: float = 1800.0,
+    deadline: Optional[float] = None,
 ) -> AsyncIterator[tuple]:
     """Spawn `cmd` and stream its stderr line-by-line as it runs.
 
@@ -549,8 +870,29 @@ async def run_proc_streaming_stderr(
         the subprocess exits; this is always the final value.
 
     Honors the same semaphore + register_proc/kill plumbing as run_proc.
+    `deadline` (a time.monotonic() value) caps the run AFTER the semaphore wait,
+    so time queued for a slot cannot push a retry past a whole-ladder budget;
+    the slot wait itself is bounded by it too, and a job aborted while queued
+    never starts its retry.
     """
-    async with _get_semaphore():
+    sem = _get_semaphore()
+    if deadline is not None:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=max(deadline - time.monotonic(), 0.0))
+        except asyncio.TimeoutError:
+            yield ("done", -1, b"deadline reached while waiting for a free slot")
+            return
+    else:
+        await sem.acquire()
+    try:
+        if deadline is not None:
+            if _demucs_aborted(job_id):
+                yield ("done", -1, b"job aborted while waiting for a free slot")
+                return
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout < 1.0:
+                yield ("done", -1, b"deadline reached while waiting for a free slot")
+                return
         p = await _spawn_with_retry(
             cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -646,6 +988,8 @@ async def run_proc_streaming_stderr(
                 p.stdout.close()
             except Exception:
                 pass
+    finally:
+        sem.release()
     yield ("done", rc, b"".join(stderr_parts))
 
 
@@ -660,15 +1004,15 @@ def _probe_codecs(path: str) -> tuple[str, str]:
         return ("", "")
     try:
         out = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=10,
+            local_inputs_only([ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path], tool="ffprobe"),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
         )
         vcodec = (out.stdout or "").strip().lower()
         out = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=10,
+            local_inputs_only([ffprobe, "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path], tool="ffprobe"),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
         )
         acodec = (out.stdout or "").strip().lower()
         return vcodec, acodec
@@ -710,9 +1054,9 @@ def _ensure_browser_playable_mp4(video_path: str) -> str:
         pass
     else:
         rc = subprocess.run(
-            [ffmpeg_bin, "-y", "-i", video_path,
+            local_inputs_only([ffmpeg_bin, "-y", "-i", video_path,
              "-c:v", "copy", "-c:a", "copy",
-             "-movflags", "+faststart", target],
+             "-movflags", "+faststart", target], tool="ffmpeg"),
             capture_output=True,
         ).returncode
         if rc != 0 or not os.path.exists(target):
@@ -720,11 +1064,11 @@ def _ensure_browser_playable_mp4(video_path: str) -> str:
     if rc != 0:
         # Full transcode — h264 baseline-ish + aac is the safe combo.
         rc = subprocess.run(
-            [ffmpeg_bin, "-y", "-i", video_path,
+            local_inputs_only([ffmpeg_bin, "-y", "-i", video_path,
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
              "-pix_fmt", "yuv420p",
              "-c:a", "aac", "-b:a", "192k",
-             "-movflags", "+faststart", target],
+             "-movflags", "+faststart", target], tool="ffmpeg"),
             capture_output=True,
         ).returncode
     if rc == 0 and os.path.exists(target) and target != video_path:
@@ -819,6 +1163,9 @@ async def _ensure_browser_playable_mp4_for_job(job_id: str, video_path: str) -> 
 # level retry on top, cleaning up the partial download between attempts so a
 # half-written `original.*` can't poison the next try.
 _YT_DOWNLOAD_RETRIES = 2  # total attempts = 1 + retries = 3
+# How long a cancelled import waits for yt-dlp's thread to notice and stop
+# (its next progress tick, or the end of an ffmpeg merge already running).
+_DOWNLOAD_STOP_TIMEOUT_S = 30.0
 
 
 def _with_target_facts(exc: BaseException, job_dir: str) -> BaseException:
@@ -924,6 +1271,24 @@ def _delete_cookie_export(cookie_file: str | None) -> bool:
     return True
 
 
+class _YtdlpLogger:
+    """Route yt-dlp output to ``logger`` so a missing/broken stdio can't fail a download."""
+
+    def debug(self, msg):
+        # yt-dlp sends both debug and info messages here ("[debug] " prefixed).
+        if not str(msg).startswith("[debug] "):
+            logger.info("yt-dlp: %s", log_safe(msg))
+
+    def info(self, msg):
+        logger.info("yt-dlp: %s", log_safe(msg))
+
+    def warning(self, msg):
+        logger.warning("yt-dlp: %s", log_safe(msg))
+
+    def error(self, msg):
+        logger.error("yt-dlp: %s", log_safe(msg))
+
+
 def yt_download_sync(
     url: str,
     job_dir: str,
@@ -932,10 +1297,13 @@ def yt_download_sync(
     sub_langs: list[str] | None = None,
     progress_hook=None,
     cookie_file: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, str, list[str]]:
     """Blocking yt-dlp download into `job_dir`.
 
-    Returns (video_path, title, downloaded_sub_files).
+    Returns (video_path, title, downloaded_sub_files). Setting `cancel_event`
+    stops the download at yt-dlp's next progress or post-processing step,
+    removes its partial files and raises ``yt_dlp.utils.DownloadCancelled``.
 
     Captions are downloaded in a separate, best-effort pass after the video
     so subtitle failures (rate-limits, missing tracks) can never derail the
@@ -947,6 +1315,17 @@ def yt_download_sync(
     """
     import glob
     import yt_dlp
+    from yt_dlp.utils import DownloadCancelled
+    from core.url_safety import (
+        check_public_url,
+        guard_outbound_connections,
+        harden_ytdlp_options,
+        ytdlp_url_guard_postprocessor,
+    )
+
+    # Every URL-import entry point validates first; re-check here so no caller
+    # can reach yt-dlp with an option-like or private-network "URL".
+    url = check_public_url(url)
     outtmpl = os.path.join(job_dir, "original.%(ext)s")
     # #1225: yt-dlp surfaces an OS write rejection as a bare
     # "Unable to download video: [Errno 22] Invalid argument" — no path, no
@@ -985,6 +1364,13 @@ def yt_download_sync(
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        # `quiet` alone still lets yt-dlp draw its progress bar on stdout and
+        # print errors to stderr. In the packaged app those are dead or closed
+        # pipes (Windows `[Errno 22] Invalid argument`, macOS `[Errno 32]
+        # Broken pipe`), which fails a download that was otherwise fine. Send
+        # every yt-dlp message to our logger and never write progress to stdio.
+        "noprogress": True,
+        "logger": _YtdlpLogger(),
         "restrictfilenames": True,
         # Don't stamp the downloaded file's mtime with the video's upload date
         # (#642): on Windows an out-of-range/invalid timestamp makes the os.utime
@@ -1014,8 +1400,13 @@ def yt_download_sync(
     _ffmpeg_bin = find_ffmpeg()
     if _ffmpeg_bin:
         ydl_opts["ffmpeg_location"] = _ffmpeg_bin
-    if progress_hook is not None:
-        ydl_opts["progress_hooks"] = [progress_hook]
+    def _stop_if_cancelled(*_args) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelled("Download cancelled")
+
+    # yt-dlp re-raises DownloadCancelled from its hooks, ending the transfer.
+    ydl_opts["progress_hooks"] = [_stop_if_cancelled, *([progress_hook] if progress_hook else [])]
+    ydl_opts["postprocessor_hooks"] = [_stop_if_cancelled]
 
     # Download with a bounded retry on transient/broken-pipe-class failures
     # (#579/#598). A broken pipe mid-mux isn't recoverable inside yt-dlp's own
@@ -1028,12 +1419,18 @@ def yt_download_sync(
     client_idx = 0
     while True:
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            _stop_if_cancelled()
+            # Native downloaders only and no live streams: everything must
+            # connect through the guard above, never through ffmpeg.
+            with guard_outbound_connections(), yt_dlp.YoutubeDL(harden_ytdlp_options(ydl_opts)) as ydl:
+                ydl.add_post_processor(ytdlp_url_guard_postprocessor(), when="before_dl")
                 info = ydl.extract_info(url, download=True)
                 path = ydl.prepare_filename(info)
             break
         except Exception as exc:
             _cleanup_partial_download(job_dir)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled("Download cancelled") from None
             # 403 Forbidden: not transient — escalate the YouTube player client,
             # which commonly bypasses a signature-protected format set (#625).
             if _is_forbidden_download_error(exc) and client_idx < len(_YT_PLAYER_CLIENTS):
@@ -1076,17 +1473,17 @@ def yt_download_sync(
     # mp4 container, and refuses .webm/.mkv outright. We probe the actual
     # codecs and transcode only when needed — `<video>` rendering is
     # what we care about, not what extension yt-dlp ended up writing.
+    _stop_if_cancelled()
     video_path = _ensure_browser_playable_mp4(video_path)
     title = info.get("title") or os.path.basename(video_path)
 
     sub_files: list[str] = []
+    _stop_if_cancelled()
     if fetch_subs:
         if sub_langs:
             langs = list(sub_langs)
         else:
-            orig = (info.get("language") or "").strip()
-            manual = list((info.get("subtitles") or {}).keys())
-            langs = sorted({*manual, *([orig] if orig else [])})
+            langs = _default_caption_languages(info)
         if not langs:
             logger.info("No captions available on %s (skipping subtitle pass)", log_safe(url))
         else:
@@ -1103,7 +1500,9 @@ def yt_download_sync(
                 "sleep_interval_subtitles": 1,
             }
             try:
-                with yt_dlp.YoutubeDL(sub_opts) as ydl_sub:
+                with guard_outbound_connections(), yt_dlp.YoutubeDL(
+                    harden_ytdlp_options(sub_opts, media=False)
+                ) as ydl_sub:
                     ydl_sub.extract_info(url, download=True)
             except Exception as e:
                 logger.warning(
@@ -1113,6 +1512,48 @@ def yt_download_sync(
             base = os.path.splitext(video_path)[0]
             sub_files = sorted(glob.glob(base + ".*.vtt"))
     return video_path, title, sub_files
+
+
+def _default_caption_languages(info: dict) -> list[str]:
+    """Return original-language caption tracks without translated auto-captions.
+
+    Some extractors omit ``language`` even though yt-dlp exposes an original
+    automatic-caption track such as ``en-orig``.  Treat that explicit suffix as
+    source metadata so caption-first ingest still works instead of needlessly
+    loading ASR.  Manual tracks remain eligible because they are authored source
+    material and yt-dlp's ``skip=translated_subs`` guard still applies.
+    """
+    original = str(info.get("language") or "").strip()
+    manual = {
+        str(language).strip()
+        for language in (info.get("subtitles") or {})
+        if str(language).strip()
+    }
+    automatic = {
+        str(language).strip()
+        for language in (info.get("automatic_captions") or {})
+        if str(language).strip()
+    }
+    selected = set(manual)
+    if original:
+        primary = original.split("-", 1)[0]
+        has_source_manual = any(
+            language == original or language.split("-", 1)[0] == primary
+            for language in manual
+        )
+        if not has_source_manual:
+            for candidate in (
+                f"{original}-orig",
+                f"{primary}-orig",
+                original,
+                primary,
+            ):
+                if candidate in automatic:
+                    selected.add(candidate)
+                    break
+    else:
+        selected.update(language for language in automatic if language.endswith("-orig"))
+    return sorted(selected)
 
 
 def parse_vtt_segments(vtt_path: str) -> list[dict]:
@@ -1129,25 +1570,14 @@ def parse_vtt_segments(vtt_path: str) -> list[dict]:
     except OSError:
         return []
 
-    def _ts(s: str) -> float:
-        # Format: HH:MM:SS.mmm or MM:SS.mmm
-        parts = s.strip().split(":")
-        try:
-            parts = [float(p.replace(",", ".")) for p in parts]
-        except ValueError:
-            return 0.0
-        if len(parts) == 3:
-            h, m, sec = parts
-        elif len(parts) == 2:
-            h, m, sec = 0.0, parts[0], parts[1]
-        else:
-            return 0.0
-        return h * 3600.0 + m * 60.0 + sec
-
     segments: list[dict] = []
-    blocks = raw.replace("\r\n", "\n").split("\n\n")
-    for block in blocks:
-        lines = [ln for ln in block.split("\n") if ln.strip() and not ln.startswith("WEBVTT") and not ln.startswith("NOTE")]
+    text = raw.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n")
+    for index, block in enumerate(webvtt_content_blocks(text, strict_blank=True)):
+        lines = [ln for ln in block.split("\n") if ln.strip()]
+        # Only the file's leading header line is metadata; the same words at
+        # the start of a cue's dialogue are spoken (#2510).
+        if index == 0 and lines and re.match(r"WEBVTT(?:[ \t]|$)", lines[0]):
+            lines = lines[1:]
         if not lines:
             continue
         # Skip numeric cue ID line if present
@@ -1155,21 +1585,120 @@ def parse_vtt_segments(vtt_path: str) -> list[dict]:
             lines = lines[1:]
         if not lines or "-->" not in lines[0]:
             continue
-        ts_line = lines[0]
-        try:
-            left, right = ts_line.split("-->")
-            # Drop any settings after the right timestamp ("00:01.000 align:left line:0%")
-            right = right.strip().split(" ")[0]
-            start = _ts(left)
-            end = _ts(right)
-        except Exception:
+        timing = parse_webvtt_timing_line(lines[0])
+        if timing is None:
             continue
-        text = " ".join(ln.strip() for ln in lines[1:]).strip()
-        # Strip inline styling like <c.colorE5E5E5>foo</c> or <00:00:01.200>
-        text = re.sub(r"<[^>]+>", "", text)
+        start, end = timing
+        text = spoken_cue_text(" ".join(ln.strip() for ln in lines[1:]), webvtt=True)
         if text:
             segments.append({"start": start, "end": end, "text": text})
     return segments
+
+
+async def _stop_download(dl_task, stop: threading.Event, job_id: str, job_dir: str) -> None:
+    """Stop a still-running yt-dlp thread, bounded, and drop its partial files."""
+    if dl_task.done():
+        return
+    stop.set()
+    done, _ = await asyncio.wait({dl_task}, timeout=_DOWNLOAD_STOP_TIMEOUT_S)
+    if not done:
+        logger.warning("Download for job %s did not stop within %.0f s", log_safe(job_id), _DOWNLOAD_STOP_TIMEOUT_S)
+        return
+    if not dl_task.cancelled():
+        dl_task.exception()  # retrieved: the cancellation is the expected outcome
+    try:
+        _cleanup_partial_download(job_dir)
+    except RuntimeError:
+        logger.warning("Cancelled download for job %s left partial files", log_safe(job_id))
+
+
+# Demucs retry ladder (#3751). A long source can exhaust GPU/RAM mid-separation
+# (exit code 1/-9); every rung below is a cheaper configuration of the SAME
+# demucs CLI, using only flags the pinned demucs accepts (`--segment` int,
+# `--overlap` float — see `python -m demucs.separate -h`).
+_DEMUCS_STEP_TIMEOUT_S = 1800.0
+#: Whole-ladder wall budget: twice the old single-attempt cap, not three times.
+#: The first attempt keeps its full cap; each retry gets min(cap, what is left).
+_DEMUCS_TOTAL_BUDGET_S = 2 * _DEMUCS_STEP_TIMEOUT_S
+_DEMUCS_MIN_RETRY_S = 120.0
+#: Smaller chunks bound per-chunk GPU memory; less overlap means fewer of them.
+_DEMUCS_LEAN_FLAGS = ["--segment", "4", "--overlap", "0.1"]
+_BACKGROUND_LOST_NOTICE = (
+    "The original background could not be separated, so this dub will contain "
+    "speech only unless you retry."
+)
+
+
+def _demucs_aborted(job_id: str) -> bool:
+    """True once the user aborted or deleted the job (its procs were killed)."""
+    job = _dub_jobs.get(job_id)
+    return job is None or bool(job.get("aborted"))
+
+
+async def _separate_background(job_id: str, audio_in: str, job_dir: str, *, paths=()) -> AsyncIterator[tuple]:
+    """Run Demucs, retrying a failed exit on cheaper configurations.
+
+    Ladder: standard on the best device → memory-lean flags on the same device
+    → CPU (only when the device was not already CPU). Yields ('progress', pct),
+    ('retry', {...}) before each retry, and returns normally on success;
+    raises with every attempt's scrubbed stderr tail when all fail. A user
+    abort or a timeout is never retried (a timeout means the machine is too
+    slow, which a retry cannot fix, and the user already waited the cap).
+    """
+    device = get_best_device()
+    ladder = [("standard", device, [])]
+    ladder.append(("lean", device, _DEMUCS_LEAN_FLAGS))
+    if device != "cpu":
+        ladder.append(("cpu", "cpu", _DEMUCS_LEAN_FLAGS))
+    started = time.monotonic()
+    failures: list[str] = []
+    for index, (label, dev, extra) in enumerate(ladder):
+        if index:
+            remaining = _DEMUCS_TOTAL_BUDGET_S - (time.monotonic() - started)
+            await asyncio.sleep(0)  # let a pending abort land before retrying
+            if _demucs_aborted(job_id) or remaining < _DEMUCS_MIN_RETRY_S:
+                break
+            timeout = min(_DEMUCS_STEP_TIMEOUT_S, remaining)
+            logger.warning(
+                "Demucs retry for %s: %s attempt on %s after: %s",
+                log_safe(job_id), label, dev, log_safe(failures[-1], limit=2300),
+            )
+            yield ("retry", {"attempt": label, "device": dev, "reason": failures[-1]})
+            shutil.rmtree(os.path.join(job_dir, "htdemucs"), ignore_errors=True)
+        else:
+            timeout = _DEMUCS_STEP_TIMEOUT_S
+        # Retries also carry the absolute deadline: slot-queue time counts.
+        kw = {"deadline": started + _DEMUCS_TOTAL_BUDGET_S} if index else {}
+        cmd = [sys.executable, "-m", "demucs.separate", "--two-stems", "vocals",
+               "-n", "htdemucs", "-d", dev, *extra, audio_in, "-o", job_dir]
+        rc, stderr_full, last_pct = -1, b"", -1
+        # demucs writes a tqdm progress bar to stderr as "  42%|████ …" — surface
+        # each new integer percent so the UI shows a bar, not a static spinner.
+        try:
+            async for evt in run_proc_streaming_stderr(job_id, cmd, timeout=timeout, **kw):
+                if evt[0] == "stderr":
+                    m = re.search(r"(\d{1,3})%", evt[1])
+                    if m:
+                        pct = max(0, min(100, int(m.group(1))))
+                        if pct != last_pct:
+                            last_pct = pct
+                            yield ("progress", pct)
+                elif evt[0] == "done":
+                    rc, stderr_full = evt[1], evt[2]
+        except HTTPException as exc:
+            if not failures:
+                raise
+            # A timeout still reports what the earlier attempts died of.
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=" | ".join([*failures, f"[{label} on {dev}] {exc.detail}"]),
+            ) from exc
+        if rc == 0:
+            return
+        failures.append(f"[{label} on {dev}] " + _media_process_error("Demucs", rc, stderr_full, paths=paths))
+        if _demucs_aborted(job_id):
+            break
+    raise Exception(" | ".join(failures))
 
 
 async def ingest_pipeline(
@@ -1187,6 +1716,9 @@ async def ingest_pipeline(
     # Audio-only jobs (#119) skip scene detection + thumbnailing below; the
     # transcribe → translate → TTS core is identical.
     input_type = (source.get("input_type") or "video").lower()
+    external_stems = source.get("external_stems") is True
+    separate_background = source.get("separate_background", True) is not False and not external_stems
+    extract_hq = separate_background or external_stems
     # Declare the run so a "clear history" arriving before this job's first
     # persistence can still withdraw it (#1252 review).
     begin_ingest(job_id)
@@ -1221,11 +1753,13 @@ async def ingest_pipeline(
                             }
                             loop.call_soon_threadsafe(dl_queue.put_nowait, payload)
 
+            stop_download = threading.Event()
             dl_task = asyncio.create_task(asyncio.to_thread(
                 yt_download_sync, url, job_dir,
                 fetch_subs=fetch_subs, sub_langs=sub_langs,
                 progress_hook=_yt_progress,
                 cookie_file=cookie_file,
+                cancel_event=stop_download,
             ))
             try:
                 while not dl_task.done():
@@ -1241,11 +1775,16 @@ async def ingest_pipeline(
                 video_path, title, sub_files = await dl_task
             except Exception as e:
                 logger.error("Download failed for job %s: %s", log_safe(job_id), log_safe(e))
-                if not dl_task.done():
-                    dl_task.cancel()
+                await _stop_download(dl_task, stop_download, job_id, job_dir)
                 yield prep_event("error", **failure.build_failure(e, stage="download"))
                 shutil.rmtree(job_dir, ignore_errors=True)
                 return
+            finally:
+                # Cancelled from any client (app, CLI, API): this generator is
+                # closed here, but yt-dlp's thread would keep downloading and
+                # reading the cookie export. Stop it before the outer cleanup
+                # removes process records and the cookie file.
+                await _stop_download(dl_task, stop_download, job_id, job_dir)
             # yt-dlp (including its optional subtitle pass) is finished. Drop
             # the login credential before the much longer audio-prep stages.
             if _delete_cookie_export(cookie_file):
@@ -1276,18 +1815,69 @@ async def ingest_pipeline(
             filename = filename_hint or os.path.basename(video_path)
 
         audio_path = os.path.join(job_dir, "audio.wav")
+        audio_hq_path = os.path.join(job_dir, "audio_hq.wav")
+        attempt = uuid.uuid4().hex
+        extract_path = os.path.join(job_dir, f"audio-{attempt}.partial.wav")
+        extract_hq_path = os.path.join(job_dir, f"audio-hq-{attempt}.partial.wav")
         ffmpeg = find_ffmpeg()
         run_proc = run_proc_factory(job_id)
 
         yield prep_event("extract_start")
         try:
-            p, _, stderr = await run_proc([
-                ffmpeg, "-i", video_path, "-vn", "-acodec", "pcm_s16le",
-                "-ar", "16000", "-ac", "1", audio_path, "-y",
-            ])
+            await asyncio.to_thread(validate_media_source, video_path)
+            # A video with no audio stream has nothing to transcribe or dub.
+            # Name that instead of letting ffmpeg fail with exit 234 and a
+            # stream dump ending in "Invalid argument".
+            await asyncio.to_thread(require_audio_stream, video_path)
+            # One decode pass, two outputs (16 kHz mono ASR + 44.1 kHz stereo
+            # for Demucs). If the combined call fails for any reason we fall
+            # through to the original two separate invocations, so behaviour
+            # and error reporting on bad media are unchanged.
+            combined_ok = False
+            if extract_hq:
+                try:
+                    p_c, _, stderr_c = await run_proc([
+                        ffmpeg, "-i", video_path,
+                        "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", extract_path,
+                        "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", extract_hq_path,
+                        "-y",
+                    ])
+                    combined_ok = (
+                        p_c.returncode == 0
+                        and os.path.exists(extract_path) and os.path.exists(extract_hq_path)
+                    )
+                    if not combined_ok:
+                        logger.info(
+                            "combined audio extraction failed (rc=%s) — retrying as "
+                            "separate ffmpeg calls", p_c.returncode)
+                        _discard_partial_audio(extract_path, extract_hq_path)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e_c:  # noqa: BLE001 — fast path only
+                    logger.info("combined audio extraction errored (%s) — falling back", type(e_c).__name__)
+                    _discard_partial_audio(extract_path, extract_hq_path)
+            if combined_ok:
+                os.replace(extract_path, audio_path)
+                try:
+                    os.replace(extract_hq_path, audio_hq_path)
+                except OSError as e_pub:  # HQ is a quality upgrade, never fatal
+                    logger.warning("HQ audio publish failed (%s) — separation falls back to the ASR file", type(e_pub).__name__)
+                    _discard_partial_audio(extract_hq_path)
+                    audio_hq_path = None
+                p, stderr = p_c, stderr_c
+            else:
+                p, _, stderr = await run_proc([
+                    ffmpeg, "-i", video_path, "-vn", "-acodec", "pcm_s16le",
+                    "-ar", "16000", "-ac", "1", extract_path, "-y",
+                ])
             if p.returncode != 0:
-                msg = (stderr.decode(errors="replace") or f"ffmpeg returned exit code {p.returncode}").strip()[:500]
+                # The probe can be undetermined (no ffprobe); recognize the
+                # same cause from ffmpeg's own wording.
+                await asyncio.to_thread(raise_for_audio_extract_failure, stderr, video_path)
+                msg = _media_process_error("FFmpeg", p.returncode, stderr, paths=(video_path, audio_path, job_dir))
                 raise Exception(msg)
+            if not combined_ok:
+                os.replace(extract_path, audio_path)
             # Second, FULL-QUALITY extraction for source separation. audio.wav
             # is deliberately 16 kHz mono — that's what ASR wants — but Demucs
             # used to separate that same file, so the music bed inherited mono
@@ -1298,25 +1888,35 @@ async def ingest_pipeline(
             # stereo original costs about the same and returns a true-stereo,
             # full-band bed. Best-effort: on failure Demucs falls back to the
             # ASR file, which is exactly the old behavior.
-            audio_hq_path = os.path.join(job_dir, "audio_hq.wav")
-            try:
-                p_hq, _, stderr_hq = await run_proc([
-                    ffmpeg, "-i", video_path, "-vn", "-acodec", "pcm_s16le",
-                    "-ar", "44100", "-ac", "2", audio_hq_path, "-y",
-                ])
-                if p_hq.returncode != 0 or not os.path.exists(audio_hq_path):
-                    logger.warning(
-                        "HQ audio extraction failed (rc=%s) — separation falls "
-                        "back to the 16k mono ASR file", p_hq.returncode,
-                    )
+            if extract_hq and not combined_ok:
+                try:
+                    p_hq, _, stderr_hq = await run_proc([
+                        ffmpeg, "-i", video_path, "-vn", "-acodec", "pcm_s16le",
+                        "-ar", "44100", "-ac", "2", extract_hq_path, "-y",
+                    ])
+                    if p_hq.returncode != 0 or not os.path.exists(extract_hq_path):
+                        logger.warning(
+                            "HQ audio extraction failed (rc=%s) — separation falls "
+                            "back to the 16k mono ASR file", p_hq.returncode,
+                        )
+                        _discard_partial_audio(extract_hq_path)
+                        audio_hq_path = None
+                    else:
+                        os.replace(extract_hq_path, audio_hq_path)
+                except Exception as e_hq:  # noqa: BLE001 — quality upgrade, never fatal
+                    logger.warning("HQ audio extraction errored (%s) — falling back", type(e_hq).__name__)
+                    _discard_partial_audio(extract_hq_path)
                     audio_hq_path = None
-            except Exception as e_hq:  # noqa: BLE001 — quality upgrade, never fatal
-                logger.warning("HQ audio extraction errored (%s) — falling back", log_safe(e_hq))
+            elif not extract_hq:
                 audio_hq_path = None
         except asyncio.CancelledError:
+            _discard_partial_audio(extract_path, extract_hq_path)
             raise
         except Exception as e:
-            logger.error("Extract failed for job %s: %s", log_safe(job_id), log_safe(e))
+            _discard_partial_audio(extract_path, extract_hq_path)
+            logger.error("Extract failed for job %s: %s", log_safe(job_id), type(e).__name__)
+            if isinstance(e, failure.InvalidMediaFileError):
+                await asyncio.to_thread(_discard_invalid_source_copy, job_dir, video_path)
             yield prep_event("error", **failure.build_failure(e, stage="extract"))
             return
 
@@ -1333,8 +1933,13 @@ async def ingest_pipeline(
             video_path = await _ensure_browser_playable_mp4_for_job(job_id, video_path)
 
         # Content-hash cache: reuse artifacts from previous matching jobs.
-        content_hash = await asyncio.to_thread(compute_file_hash, audio_path)
-        cached = find_cached_job(content_hash, job_id)
+        # External stems belong to this job and never enter the ingest cache.
+        content_hash = "" if external_stems else await asyncio.to_thread(compute_file_hash, audio_path)
+        # Separation mode is part of artifact identity: neither mode may reuse
+        # stems (or their absence) from the other mode. Legacy hashes keep music.
+        if content_hash and not separate_background:
+            content_hash += ":voice-only"
+        cached = find_cached_job(content_hash, job_id) if content_hash else None
         if cached:
             logger.info("Cache hit for job %s (hash %s) → reusing artifacts from %s",
                         log_safe(job_id), log_safe(content_hash[:12]), log_safe(cached["job_id"]))
@@ -1343,15 +1948,15 @@ async def ingest_pipeline(
             thumb_path = os.path.join(job_dir, "thumb.jpg")
 
             if cached["vocals_path"] and os.path.isfile(cached["vocals_path"]):
-                shutil.copy2(cached["vocals_path"], vocals_path)
+                _copy_into_job(cached["vocals_path"], vocals_path)
             else:
                 vocals_path = audio_path
             if cached["no_vocals_path"] and os.path.isfile(cached["no_vocals_path"]):
-                shutil.copy2(cached["no_vocals_path"], no_vocals_path)
+                _copy_into_job(cached["no_vocals_path"], no_vocals_path)
             else:
                 no_vocals_path = None
             if cached["thumb_path"] and os.path.isfile(cached["thumb_path"]):
-                shutil.copy2(cached["thumb_path"], thumb_path)
+                _copy_into_job(cached["thumb_path"], thumb_path)
             else:
                 thumb_path = None
 
@@ -1371,8 +1976,10 @@ async def ingest_pipeline(
                 "youtube_subs": youtube_subs_by_lang or None,
                 "input_type": input_type,
                 "source_lang_override": source.get("source_lang"),
+                "separate_background": separate_background,
+                "background_separation": "skipped" if not separate_background else "ok",
             }
-            if not put_and_save_job(
+            if not await aput_and_save_job(
                 job_id, full_job, filename=filename, duration=dur, content_hash=content_hash,
             ):
                 logger.info("Dub job %s was deleted during ingest — discarding its result", log_safe(job_id))
@@ -1400,8 +2007,10 @@ async def ingest_pipeline(
                 "youtube_subs": youtube_subs_by_lang or None,
                 "input_type": input_type,
                 "source_lang_override": source.get("source_lang"),
+                "separate_background": separate_background,
+                "external_stems": external_stems,
             }
-            if not put_and_save_job(
+            if not await aput_and_save_job(
                 job_id, partial, filename=filename, duration=dur, content_hash=content_hash,
             ):
                 logger.info("Dub job %s was deleted during ingest — discarding its result", log_safe(job_id))
@@ -1413,116 +2022,139 @@ async def ingest_pipeline(
             no_vocals_path = os.path.join(job_dir, "no_vocals.wav")
             scene_cuts: list = []
 
-            yield prep_event("demucs_start")
+            async def _scan_scenes() -> list:
+                # -an -sn: only the video stream is needed for the scene filter.
+                _p, _, stderr_scene = await run_proc([
+                    ffmpeg, "-i", video_path, "-an", "-sn", "-filter:v",
+                    "select='gt(scene,0.3)',showinfo", "-f", "null", "-",
+                ], timeout=600.0)
+                return [float(m.group(1)) for m in re.finditer(
+                    r"pts_time:([\d\.]+)", stderr_scene.decode(errors="replace"))]
+
+            # Scene detection is CPU-only ffmpeg and independent of Demucs, so on
+            # hosts where Demucs runs on a GPU it starts now and overlaps it. On
+            # CPU-only hosts both would fight for the same cores: stay serial.
+            scene_task = None
             try:
-                demucs_cmd = [sys.executable, "-m", "demucs.separate",
-                              "--two-stems", "vocals", "-n", "htdemucs", "-d", get_best_device(),
-                              audio_hq_path or audio_path, "-o", job_dir]
-                rc = -1
-                stderr_full = b""
-                last_pct = -1
-                # demucs writes a tqdm progress bar to stderr as
-                # "  42%|████      | …" — surface each new integer percent
-                # to the UI so the user sees the bar instead of a static
-                # spinner during the multi-minute separation step.
-                async for evt in run_proc_streaming_stderr(job_id, demucs_cmd, timeout=1800.0):
-                    if evt[0] == "stderr":
-                        m = re.search(r"(\d{1,3})%", evt[1])
-                        if m:
-                            pct = max(0, min(100, int(m.group(1))))
-                            if pct != last_pct:
-                                last_pct = pct
-                                yield prep_event("demucs_progress", percent=pct)
-                    elif evt[0] == "done":
-                        rc, stderr_full = evt[1], evt[2]
-                if rc != 0:
-                    raise Exception(stderr_full.decode(errors="replace")[:500])
-                # Stems land under the INPUT's basename ("audio_hq" when the
-                # full-quality extraction succeeded, "audio" on its fallback).
-                demucs_out = os.path.join(
-                    job_dir, "htdemucs",
-                    os.path.splitext(os.path.basename(audio_hq_path or audio_path))[0],
-                )
-                if os.path.exists(os.path.join(demucs_out, "vocals.wav")):
-                    shutil.move(os.path.join(demucs_out, "vocals.wav"), vocals_path)
-                    shutil.move(os.path.join(demucs_out, "no_vocals.wav"), no_vocals_path)
-                    shutil.rmtree(os.path.join(job_dir, "htdemucs"), ignore_errors=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning("Demucs failed for %s, falling back to mixed audio: %s", log_safe(job_id), log_safe(e))
-                # plan-04: surface the degradation (job continues with mixed audio).
-                yield prep_event("warning", **failure.build_failure(e, stage="demucs", include_diagnostic=False))
-                vocals_path = audio_path
-                no_vocals_path = None
-            yield prep_event("demucs_done",
-                             has_bg=bool(no_vocals_path and os.path.exists(no_vocals_path)))
+                gpu_host = input_type != "audio" and get_best_device() != "cpu"
+            except Exception:  # noqa: BLE001 — unknown device: stay serial
+                gpu_host = False
+            if gpu_host:
+                scene_task = asyncio.create_task(_scan_scenes())
+            try:
 
-            # Audio-only jobs (#119) have no video to scan or thumbnail. Skip
-            # both ffmpeg passes but still emit scene_done (count=0) so the
-            # prep SSE contract the frontend waits on is unchanged.
-            thumb_path = os.path.join(job_dir, "thumb.jpg")
-            if input_type == "audio":
-                # No scenes/thumbnail in audio — emit the start/done pair anyway
-                # so the prep SSE stage sequence stays symmetric with the video
-                # path (the frontend's stage tracker expects both).
-                yield prep_event("scene_start")
-                yield prep_event("scene_done", count=0)
-                thumb_path = None
-            else:
-                yield prep_event("scene_start")
-                try:
-                    p, _, stderr_scene = await run_proc([
-                        ffmpeg, "-i", video_path, "-filter:v",
-                        "select='gt(scene,0.3)',showinfo", "-f", "null", "-",
-                    ], timeout=600.0)
-                    matches = re.finditer(r"pts_time:([\d\.]+)", stderr_scene.decode(errors="replace"))
-                    scene_cuts = [float(m.group(1)) for m in matches]
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.warning("Scene detection failed for %s: %s", log_safe(job_id), log_safe(e))
-                    yield prep_event("warning", **failure.build_failure(e, stage="scene", include_diagnostic=False))
-                yield prep_event("scene_done", count=len(scene_cuts))
+                if separate_background:
+                    yield prep_event("demucs_start")
+                    try:
+                        async for evt in _separate_background(
+                            job_id, audio_hq_path or audio_path, job_dir, paths=(audio_hq_path, audio_path, job_dir),
+                        ):
+                            if evt[0] == "progress":
+                                yield prep_event("demucs_progress", percent=evt[1])
+                            elif evt[0] == "retry":
+                                yield prep_event("demucs_retry", **evt[1])
+                        # Stems land under the INPUT's basename ("audio_hq" when the
+                        # full-quality extraction succeeded, "audio" on its fallback).
+                        demucs_out = os.path.join(
+                            job_dir, "htdemucs",
+                            os.path.splitext(os.path.basename(audio_hq_path or audio_path))[0],
+                        )
+                        if os.path.exists(os.path.join(demucs_out, "vocals.wav")):
+                            shutil.move(os.path.join(demucs_out, "vocals.wav"), vocals_path)
+                            shutil.move(os.path.join(demucs_out, "no_vocals.wav"), no_vocals_path)
+                            shutil.rmtree(os.path.join(job_dir, "htdemucs"), ignore_errors=True)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        from core.scrub import scrub_text
+                        detail = f"{type(e).__name__}: {scrub_text(str(e))}"
+                        logger.warning("Demucs failed for %s, falling back to mixed audio: %s", log_safe(job_id), log_safe(detail, limit=12100))
+                        e = Exception(f"{_BACKGROUND_LOST_NOTICE} {e}")
+                        # plan-04: surface the degradation (job continues with mixed audio).
+                        warning = failure.build_failure(e, stage="demucs", include_diagnostic=False)
+                        yield prep_event("warning", **{
+                            key: scrub_text(value) if isinstance(value, str) else value
+                            for key, value in warning.items()
+                        })
+                        vocals_path = audio_path
+                        no_vocals_path = None
+                else:
+                    vocals_path = audio_path
+                    no_vocals_path = None
+                has_bg = bool(no_vocals_path and os.path.exists(no_vocals_path))
+                yield prep_event("demucs_done", has_bg=has_bg, skipped=not separate_background)
 
-                offset = max(0.5, min(1.5, dur * 0.1)) if dur else 1.0
-                try:
-                    await run_proc([
-                        ffmpeg, "-y", "-ss", f"{offset:.2f}", "-i", video_path,
-                        "-vframes", "1", "-vf", "scale=320:-2",
-                        "-q:v", "4", thumb_path,
-                    ], timeout=30.0)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.warning("Thumbnail extraction failed for %s: %s", log_safe(job_id), log_safe(e))
-                    yield prep_event("warning", **failure.build_failure(e, stage="thumbnail", include_diagnostic=False))
+                # Audio-only jobs (#119) have no video to scan or thumbnail. Skip
+                # both ffmpeg passes but still emit scene_done (count=0) so the
+                # prep SSE contract the frontend waits on is unchanged.
+                thumb_path = os.path.join(job_dir, "thumb.jpg")
+                if input_type == "audio":
+                    # No scenes/thumbnail in audio — emit the start/done pair anyway
+                    # so the prep SSE stage sequence stays symmetric with the video
+                    # path (the frontend's stage tracker expects both).
+                    yield prep_event("scene_start")
+                    yield prep_event("scene_done", count=0)
+                    thumb_path = None
+                else:
+                    yield prep_event("scene_start")
+                    try:
+                        scene_cuts = await (scene_task if scene_task is not None else _scan_scenes())
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.warning("Scene detection failed for %s: %s", log_safe(job_id), log_safe(e))
+                        yield prep_event("warning", **failure.build_failure(e, stage="scene", include_diagnostic=False))
+                    yield prep_event("scene_done", count=len(scene_cuts))
 
-            # The job can legitimately be gone by now — everything above takes
-            # minutes and `DELETE /dub/history/{id}` pops the record. Deleting
-            # an in-flight dub used to raise KeyError here and surface as the
-            # toast `ingest: 'mgw39lx3'` (#1252/#1253). A withdrawn job is not
-            # an error: stop quietly rather than re-persisting what the user
-            # just deleted.
-            # Merge and persist as one step: a delete landing BETWEEN them
-            # would remove the row and then have it written straight back, so
-            # the dub the user deleted reappears in history (#1252 review).
-            if not merge_and_save_job(
-                job_id,
-                {
-                    "vocals_path": vocals_path,
-                    "no_vocals_path": no_vocals_path,
-                    "thumb_path": thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
-                    "scene_cuts": scene_cuts,
-                },
-                filename=filename,
-                duration=dur,
-                content_hash=content_hash,
-            ):
-                logger.info("Dub job %s was deleted during ingest — discarding its result", log_safe(job_id))
-                yield prep_event("cancelled")
-                return
-            yield prep_event("ready", job_id=job_id, duration=round(dur, 2), filename=filename)
+                    offset = max(0.5, min(1.5, dur * 0.1)) if dur else 1.0
+                    try:
+                        await run_proc([
+                            ffmpeg, "-y", "-ss", f"{offset:.2f}", "-i", video_path,
+                            "-vframes", "1", "-vf", "scale=320:-2",
+                            "-q:v", "4", thumb_path,
+                        ], timeout=30.0)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.warning("Thumbnail extraction failed for %s: %s", log_safe(job_id), log_safe(e))
+                        yield prep_event("warning", **failure.build_failure(e, stage="thumbnail", include_diagnostic=False))
+
+                # The job can legitimately be gone by now — everything above takes
+                # minutes and `DELETE /dub/history/{id}` pops the record. Deleting
+                # an in-flight dub used to raise KeyError here and surface as the
+                # toast `ingest: 'mgw39lx3'` (#1252/#1253). A withdrawn job is not
+                # an error: stop quietly rather than re-persisting what the user
+                # just deleted.
+                # Merge and persist as one step: a delete landing BETWEEN them
+                # would remove the row and then have it written straight back, so
+                # the dub the user deleted reappears in history (#1252 review).
+                if not merge_and_save_job(
+                    job_id,
+                    {
+                        "vocals_path": vocals_path,
+                        "no_vocals_path": no_vocals_path,
+                        "background_separation": ("ok" if has_bg else "failed") if separate_background else "skipped",
+                        "thumb_path": thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
+                        "scene_cuts": scene_cuts,
+                    },
+                    filename=filename,
+                    duration=dur,
+                    content_hash=content_hash,
+                ):
+                    logger.info("Dub job %s was deleted during ingest — discarding its result", log_safe(job_id))
+                    yield prep_event("cancelled")
+                    return
+                yield prep_event("ready", job_id=job_id, duration=round(dur, 2), filename=filename)
+            finally:
+                if scene_task is not None:
+                    if not scene_task.done():
+                        scene_task.cancel()
+                        # Let its ffmpeg release the source before the caller's
+                        # cleanup removes the job dir (Windows keeps open files
+                        # undeletable). Bounded so a stuck child cannot hang us.
+                        await asyncio.wait({scene_task}, timeout=5.0)
+                    elif not scene_task.cancelled():
+                        scene_task.exception()  # mark retrieved; failure already surfaced
 
     except asyncio.CancelledError:
         logger.info("Dub prep cancelled for job %s; killing subprocesses and cleaning up", log_safe(job_id))
