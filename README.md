@@ -1,29 +1,27 @@
 <div align="center">
-  <h1><sub><img src="docs/logo.png" alt="" width="36" height="36" /></sub> VoiceStudio</h1>
+  <h1><sub><img src="docs/logo.png" alt="" width="36" height="36" /></sub> VoiceStudio 中文版</h1>
 
   <p>
-    <a href="https://trendshift.io/repositories/28176?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-28176" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/28176" alt="VoiceStudio 在 Trendshift 上的热度排名徽章" width="220" height="48" /></a>
-  </p>
-  <p>
-    <strong>🎉 <a href="https://github.com/debpalash/VoiceStudio/stargazers">GitHub Star 突破 10 万，感谢大家！</a></strong>
+    <strong>中文镜像</strong> · 应用源码与上游 <a href="https://github.com/debpalash/VoiceStudio">debpalash/VoiceStudio</a> 完全一致<br />
+    中文文档、社区规范与国内网络指引由本仓库维护
   </p>
   <h2>AI 语音工作室，就在你的设备上。</h2>
   <h3>支持 646 种语言的声音克隆、声音设计、配音、听写、转录与有声朗读。</h3>
   <p>可在你的笔记本电脑、台式机、服务器、手机、平板电脑等设备上运行</p>
   <p>
-    <a href="https://voicestudio.sh/?utm_source=github&utm_medium=readme&utm_campaign=project">官网</a> ·
-    <a href="https://github.com/debpalash/VoiceStudio/releases/latest">下载</a> ·
-    <a href="#开始使用">快速上手</a> ·
-    <a href="#文档">文档</a> ·
-    <a href="https://voicestudio.sh/pro?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=project">VoiceStudio Pro</a> ·
-    <a href="https://app.voicestudio.sh/?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=project">VoiceStudio Cloud</a>
+    <a href="#快速开始">🚀 快速开始（国内网络）</a> ·
+    <a href="https://github.com/debpalash/VoiceStudio/releases/latest">下载安装包</a> ·
+    <a href="#开始使用">安装方式</a> ·
+    <a href="#文档">文档</a>
   </p>
   <!-- README_LANGUAGES_START -->
   <a id="readme-languages"></a>
+  <details><summary><sub>🌍 其他语言（20）</sub></summary>
   <p><sub>
     <a href="README.en.md" lang="en">🇬🇧 English</a> · <strong lang="zh-CN">🇨🇳 简体中文</strong> · <a href="docs/readme/README_JA.md" lang="ja">🇯🇵 日本語</a> · <a href="docs/readme/README_KO.md" lang="ko">🇰🇷 한국어</a> · <a href="docs/readme/README_RU.md" lang="ru">🇷🇺 Русский</a> · <a href="docs/readme/README_AR.md" lang="ar">🇸🇦 العربية</a> · <a href="docs/readme/README_DE.md" lang="de">🇩🇪 Deutsch</a> · <a href="docs/readme/README_ES.md" lang="es">🇪🇸 Español</a> · <a href="docs/readme/README_FR.md" lang="fr">🇫🇷 Français</a> · <a href="docs/readme/README_HI.md" lang="hi">🇮🇳 हिन्दी</a><br />
     <a href="docs/readme/README_ID.md" lang="id">🇮🇩 Bahasa Indonesia</a> · <a href="docs/readme/README_IT.md" lang="it">🇮🇹 Italiano</a> · <a href="docs/readme/README_NL.md" lang="nl">🇳🇱 Nederlands</a> · <a href="docs/readme/README_PL.md" lang="pl">🇵🇱 Polski</a> · <a href="docs/readme/README_PT.md" lang="pt">🇵🇹 Português</a> · <a href="docs/readme/README_TH.md" lang="th">🇹🇭 ไทย</a> · <a href="docs/readme/README_TR.md" lang="tr">🇹🇷 Türkçe</a> · <a href="docs/readme/README_TW.md" lang="zh-TW">🇹🇼 繁體中文</a> · <a href="docs/readme/README_UK.md" lang="uk">🇺🇦 Українська</a> · <a href="docs/readme/README_VI.md" lang="vi">🇻🇳 Tiếng Việt</a>
   </sub></p>
+  </details>
   <!-- README_LANGUAGES_END -->
 
 
@@ -54,8 +52,6 @@
 <p align="center">
   <a href="https://github.com/debpalash/VoiceStudio/releases/latest"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-993f61?style=for-the-badge&amp;logo=github&amp;logoColor=ffffff" alt="下载" height="24" /></a>
   <a href="#开始使用"><img src="https://img.shields.io/badge/%E5%BF%AB%E9%80%9F%E4%B8%8A%E6%89%8B-27272a?style=for-the-badge" alt="快速上手" height="24" /></a>
-  <a href="https://voicestudio.sh/pro?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=project&amp;utm_content=hero-badge"><img src="https://img.shields.io/badge/VoiceStudio%20Pro-27272a?style=for-the-badge" alt="VoiceStudio Pro" height="24" /></a>
-  <a href="https://app.voicestudio.sh/?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=project&amp;utm_content=hero-badge"><img src="https://img.shields.io/badge/VoiceStudio%20Cloud-27272a?style=for-the-badge" alt="VoiceStudio Cloud" height="24" /></a>
 </p>
 
 <a id="what-you-can-do"></a>
@@ -451,6 +447,35 @@ iOS / iPadOS 17+ · 预览版 · 下载模型后可在设备上离线运行。
 
 <a id="get-started"></a>
 
+<a id="快速开始"></a>
+
+## 快速开始（国内网络）
+
+**第一步：下载安装包**
+
+到 [上游 Releases](https://github.com/debpalash/VoiceStudio/releases/latest) 选择对应平台的安装包：
+
+| 平台 | 文件 |
+| --- | --- |
+| Windows | `VoiceStudio-<版本>-win-x64.exe`（以 Releases 页实际文件名为准） |
+| macOS（Apple 芯片） | `VoiceStudio-<版本>-mac-arm64.dmg` |
+| macOS（Intel） | `VoiceStudio-<版本>-mac-x64.dmg` |
+| Linux | `VoiceStudio-<版本>-linux-x64.AppImage` |
+
+**第二步：首次启动会自动下载模型**
+
+应用从 Hugging Face 拉取语音模型。**当 `huggingface.co` 访问不畅时，应用会自动探测社区镜像并回退**，无需手动配置；也可以通过环境变量 `OMNIVOICE_HF_ENDPOINT_MODE` 手动指定端点。细节（英文）：[模型下载说明](docs/downloading-models.md)。
+
+**安装脚本方式**（macOS / Linux）：
+
+```sh
+curl -fsSL https://voicestudio.sh/install | sh
+```
+
+如果脚本因 `raw.githubusercontent.com` 受阻而失败，直接用第一步的安装包即可，两者效果相同。
+
+> 本仓库不修改安装包与模型文件——以上下载均来自上游官方发布，安全性与原版完全一致。
+
 ## 开始使用
 
 按上方方式安装后，打开 **声音克隆**，选择一个声音或添加清晰的参考录音，输入文本并生成。应用会在下载模型前征求你的同意。
@@ -545,6 +570,15 @@ https://github.com/debpalash/VoiceStudio/blob/main/docs/install/agent.md
 ## 许可证与负责任使用
 
 [AGPL-3.0](LICENSE) 覆盖本应用，包括在其条款下的商业用途。模型权重、声音和生成内容各有其许可证，模型管理器会为每个模型列出（[清单](docs/licensing/model-inventory.md)）。只有在声音所有者许可的情况下才能克隆其声音。详情：[LICENSE-NOTICE.md](LICENSE-NOTICE.md)。
+
+<a id="about-upstream"></a>
+
+## 关于上游
+
+- 上游项目：[debpalash/VoiceStudio](https://github.com/debpalash/VoiceStudio)（AGPL-3.0，📈 [Trendshift 热度榜](https://trendshift.io/repositories/28176)）
+- 上游公告：🎉 [GitHub Star 突破 10 万，感谢大家](https://github.com/debpalash/VoiceStudio/stargazers)
+- 本仓库的改动范围：中文 README 与社区文档（贡献指南、行为准则、安全政策、issue/PR 模板）；应用源码、安装包与模型均与上游一致，不收录赞助与推广内容
+- 上游的商业增值服务与本仓库无关：[VoiceStudio Pro](https://voicestudio.sh/pro) · [VoiceStudio Cloud](https://app.voicestudio.sh/)
 
 <a id="community-tutorials"></a>
 
